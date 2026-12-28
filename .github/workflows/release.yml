@@ -1,0 +1,144 @@
+name: Build HyPaste
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 构建完成后
+        type: choice
+        required: true
+        default: 仅下载
+        options:
+          - 仅下载
+          - 创建草稿
+          - 正式发布
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'ShiweiCao/HyPaste' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: macos-26
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      file: ${{ steps.package.outputs.file }}
+      checksum: ${{ steps.package.outputs.checksum }}
+      feed_checksum: ${{ steps.package.outputs.feed_checksum }}
+      build: ${{ steps.package.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 编译、打包并测试解压后的应用
+        id: package
+        env:
+          HYPASTE_P12_BASE64: ${{ secrets.HYPASTE_P12_BASE64 }}
+          HYPASTE_P12_PASSWORD: ${{ secrets.HYPASTE_P12_PASSWORD }}
+          HYPASTE_SPARKLE_KEY: ${{ secrets.HYPASTE_SPARKLE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${HYPASTE_P12_BASE64:?缺少发布证书}" "${HYPASTE_P12_PASSWORD:?缺少证书密码}" "${HYPASTE_SPARKLE_KEY:?缺少更新密钥}"
+          export HYPASTE_RELEASE_KEYS
+          HYPASTE_RELEASE_KEYS=$(mktemp -d "$RUNNER_TEMP/hypaste.XXXXXX")
+          trap 'rm -r "$HYPASTE_RELEASE_KEYS"' EXIT
+          (
+            umask 077
+            printf '%s' "$HYPASTE_P12_BASE64" | base64 -D > "$HYPASTE_RELEASE_KEYS/identity.p12"
+            printf '%s' "$HYPASTE_P12_PASSWORD" > "$HYPASTE_RELEASE_KEYS/password"
+            printf '%s' "$HYPASTE_SPARKLE_KEY" > "$HYPASTE_RELEASE_KEYS/sparkle.key"
+          )
+          unset HYPASTE_P12_BASE64 HYPASTE_P12_PASSWORD HYPASTE_SPARKLE_KEY
+          bash Scripts/release.sh
+          echo "build=$(plutil -extract CFBundleVersion raw Info.plist)" >> "$GITHUB_OUTPUT"
+          echo "feed_checksum=$(shasum -a 256 .build/release-assets/appcast.xml | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
+          file="HyPaste-$version-macOS-arm64.zip"
+          checksum=$(shasum -a 256 ".build/release-assets/$file" | awk '{print $1}')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+      - name: 上传可直接解压的 ZIP
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: .build/release-assets/${{ steps.package.outputs.file }}
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: 上传签名更新清单
+        uses: actions/upload-artifact@v7
+        with:
+          path: .build/release-assets/appcast.xml
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: 显示下载链接
+        env:
+          URL: ${{ steps.upload.outputs.artifact-url }}
+          FILE: ${{ steps.package.outputs.file }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          echo "[$FILE]($URL) · Apple Silicon · macOS 14+ · 固定自签名，未经 Apple 公证" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "SHA-256 $CHECKSUM" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: inputs.mode == '创建草稿' || inputs.mode == '正式发布'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: hypaste-release-${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.file }}
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: appcast.xml
+          skip-decompress: true
+      - name: 用本次构建的提交创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ needs.build.outputs.version }}
+          FILE: ${{ needs.build.outputs.file }}
+          CHECKSUM: ${{ needs.build.outputs.checksum }}
+          FEED_CHECKSUM: ${{ needs.build.outputs.feed_checksum }}
+          BUILD: ${{ needs.build.outputs.build }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$FILE" == "HyPaste-$VERSION-macOS-arm64.zip" ]]
+          echo "$CHECKSUM  $FILE" | sha256sum --check
+          echo "$FEED_CHECKSUM  appcast.xml" | sha256sum --check
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs" || gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::版本 $tag 已存在，请检查已有草稿或更新 Info.plist 中的版本号。"
+            exit 1
+          fi
+          latest=$(gh release list --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
+          if [[ -n "$latest" ]]; then
+            gh release download "$latest" --pattern appcast.xml --dir previous
+            previous=$(python3 -c 'import xml.etree.ElementTree as ET; print(int(ET.parse("previous/appcast.xml").findtext("./channel/item/{*}version")))')
+            if (( BUILD <= previous )); then
+              echo "::error::请将 CFBundleVersion 增加到 $previous 以上。"
+              exit 1
+            fi
+          fi
+          args=(--notes-file -)
+          if [[ "$MODE" == "创建草稿" ]]; then args+=(--draft); fi
+          gh release create "$tag" "$FILE" appcast.xml --target "$GITHUB_SHA" --title "HyPaste $tag" "${args[@]}" <<EOF
+          适用于 Apple Silicon，需 macOS 14 或更高版本。下载 $FILE 并解压，将「轻贴.app」移入「应用程序」文件夹。
+
+          本版本使用固定自签名证书，未经 Apple 公证。macOS 可能阻止首次启动。后续可右键点击菜单栏图标，选择「检查更新…」。
+
+          SHA-256 $CHECKSUM
+          EOF

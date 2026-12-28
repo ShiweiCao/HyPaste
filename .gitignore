@@ -1,0 +1,28 @@
+.build/
+.swiftpm/
+.DS_Store
+轻贴.app/
+
+# Generated test runs and local design materials
+/Reports/
+/PLAN.md
+/轻贴交互样稿.html
+/轻贴*预览.png
+
+# Local settings, signing material and clipboard exports
+.env
+.env.*
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+*.qta
+*.sqlite
+*.sqlite-*
+
+# Publisher material and local distribution archives
+*.keychain-db
+*.pem
+/Release/
+/轻贴.zip
+/HyPaste-*.zip
