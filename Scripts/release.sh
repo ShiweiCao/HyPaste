@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 source Scripts/release-public.conf
 keys="${HYPASTE_RELEASE_KEYS:-$HOME/Library/Application Support/HyPaste/Release}"
 bash Scripts/check-release-keys.sh "$keys"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  bash Scripts/sign-release.sh --check "$keys"
+fi
 version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
 build=$(plutil -extract CFBundleVersion raw Info.plist)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || {
