@@ -5,6 +5,11 @@ private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 struct SQLRow {
   let s: OpaquePointer
   func string(_ i: Int32 = 0) -> String { String(cString: sqlite3_column_text(s, i)) }
+  func fullText(_ i: Int32) -> String {
+    guard let bytes = sqlite3_column_text(s, i) else { return "" }
+    let buffer = UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(s, i)))
+    return String(decoding: buffer, as: UTF8.self)
+  }
   func data(_ i: Int32 = 0) -> Data {
     Data(bytes: sqlite3_column_blob(s, i)!, count: Int(sqlite3_column_bytes(s, i)))
   }
@@ -19,6 +24,10 @@ struct Change: Codable {
 
 // Use from one serial queue. A transaction commits the event, index and pending change together.
 final class Store {
+  static let displaySourceColumn = """
+    CASE WHEN source COLLATE NOCASE IN ('\(EntrySource.loginWindow)', '\(EntrySource.loginWindowBundle)')
+    THEN '\(EntrySource.unknown)' ELSE source END
+    """
   let root: URL
   var db: OpaquePointer?
   var device = ""
@@ -47,6 +56,7 @@ final class Store {
       CREATE INDEX IF NOT EXISTS ordering ON events(stamp DESC,device DESC,seq DESC,id DESC);
       CREATE INDEX IF NOT EXISTS linked ON events(hash);
       CREATE TABLE IF NOT EXISTS tags(event TEXT,tag TEXT,PRIMARY KEY(event,tag));
+      CREATE TABLE IF NOT EXISTS tagColors(locked INTEGER,tag TEXT,color TEXT,PRIMARY KEY(locked,tag));
       CREATE TRIGGER IF NOT EXISTS clearTags AFTER DELETE ON events BEGIN DELETE FROM tags WHERE event=old.id; END;
       CREATE TABLE IF NOT EXISTS linkCache(id TEXT PRIMARY KEY, stamp REAL, title TEXT, data BLOB);
       CREATE TABLE IF NOT EXISTS tomb(id TEXT PRIMARY KEY);
@@ -68,6 +78,9 @@ final class Store {
           INSERT INTO search(rowid,body) VALUES(new.rowid,new.body); END;
         CREATE TRIGGER IF NOT EXISTS removeSearch AFTER DELETE ON events BEGIN
           INSERT INTO search(search,rowid,body) VALUES('delete',old.rowid,old.body); END;
+        CREATE TRIGGER IF NOT EXISTS updateSearch AFTER UPDATE OF body ON events BEGIN
+          INSERT INTO search(search,rowid,body) VALUES('delete',old.rowid,old.body);
+          INSERT INTO search(rowid,body) VALUES(new.rowid,new.body); END;
         """)
     }
     _ = try directory(root.appendingPathComponent("Objects"))
@@ -112,11 +125,11 @@ final class Store {
   func count(_ sql: String, _ args: [Any] = []) throws -> Int {
     try rows(sql, args) { $0.int() }.first ?? 0
   }
-  func transaction<T>(_ action: () throws -> T) throws -> T {
+  func transaction<T>(permittedBy permit: TagPermit? = nil, _ action: () throws -> T) throws -> T {
     try exec("BEGIN IMMEDIATE")
     do {
       let result = try action()
-      try exec("COMMIT")
+      if let permit { try permit.withAccess { try exec("COMMIT") } } else { try exec("COMMIT") }
       return result
     } catch {
       try? exec("ROLLBACK")
@@ -133,19 +146,52 @@ final class Store {
     guard
       let bytes = try rows(
         "SELECT bytes FROM objects WHERE hash=?", [e.hash],
-        { row in
-          sqlite3_column_type(row.s, 0) == SQLITE_NULL
-            ? try Data(contentsOf: object(e.hash)) : row.data()
-        }
+        { row in try objectBytes(row, column: 0, hash: e.hash) }
       ).first
     else { throw Failure("记录已移除") }
     return try unpack(bytes)
+  }
+  private func objectBytes(_ row: SQLRow, column: Int32, hash: String) throws -> Data {
+    sqlite3_column_type(row.s, column) == SQLITE_NULL
+      ? try Data(contentsOf: object(hash)) : row.data(column)
+  }
+  func searchExcerpts(in entries: [Entry], for query: String) throws -> [String: String] {
+    guard !query.isEmpty else { return [:] }
+    var result: [String: String] = [:]
+    var missing: [String: [String]] = [:]
+    for entry in entries where [.text, .rich, .code].contains(entry.kind) {
+      if let match = SearchMatch.range(in: entry.preview, query: query) {
+        let leading = entry.preview[..<match.lowerBound]
+        if leading.prefix(32).count == 32 || leading.contains(where: \.isNewline) {
+          result[entry.id] = SearchMatch.excerpt(in: entry.preview, around: match)
+        }
+      } else if entry.preview.count == Entry.previewLimit {
+        missing[entry.hash, default: []].append(entry.id)
+      }
+    }
+    let hashes = Array(missing.keys)
+    for start in stride(from: 0, to: hashes.count, by: 128) {
+      let batch = hashes[start..<min(start + 128, hashes.count)]
+      let marks = batch.map { _ in "?" }.joined(separator: ",")
+      _ = try rows("SELECT hash,bytes FROM objects WHERE hash IN (\(marks))", Array(batch)) { row in
+        let hash = row.string()
+        if let data = try? objectBytes(row, column: 1, hash: hash),
+          let payload: Payload = try? unpack(data),
+          let match = SearchMatch.range(in: payload.text, query: query)
+        {
+          let excerpt = SearchMatch.excerpt(in: payload.text, around: match)
+          for id in missing[hash] ?? [] { result[id] = excerpt }
+        }
+      }
+    }
+    return result
   }
   func write(_ e: inout Entry, _ p: Payload) throws {
     let data = try pack(p)
     e.hash = digest(data)
     e.kind = p.kind
-    e.preview = String(p.body.prefix(640))
+    e.preview = String(p.body.prefix(Entry.previewLimit))
+    e.details = EntryDetails.make(p, kind: e.kind)
     e.saved = !p.copies.isEmpty
     if try count("SELECT count(*) FROM objects WHERE hash=?", [e.hash]) == 0 {
       var bytes: Any = data
@@ -278,7 +324,8 @@ final class Store {
       args += [term, term]
     }
     for (key, val) in [
-      ("device", filter.device), ("source", filter.source), ("kind", filter.kind?.rawValue ?? ""),
+      ("device", filter.device), ("(\(Self.displaySourceColumn))", filter.source),
+      ("kind", filter.kind?.rawValue ?? ""),
     ] where !val.isEmpty {
       predicates.append(key + "=?")
       args.append(val)

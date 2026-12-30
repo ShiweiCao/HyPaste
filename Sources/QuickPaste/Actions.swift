@@ -161,11 +161,15 @@ extension Controller {
     update(e) { $0.locked = true }
   }
   func exclude(_ id: String) {
-    var ids = clip.excluded
-    ids.insert(id)
+    guard !id.isEmpty, !EntrySource.isLoginWindow(id) else { return }
+    setExcluded(clip.excluded.union([id]))
+    hint = "已排除来源应用"
+  }
+  func setExcluded(_ ids: Set<String>) {
+    guard ids != clip.excluded else { return }
     prefs.set(ids.sorted().joined(separator: ", "), forKey: "excluded")
     clip.excluded = ids
-    hint = "已排除来源应用"
+    objectWillChange.send()
   }
   func uploadSelected() {
     let rows = chosen.filter {

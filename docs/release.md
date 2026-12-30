@@ -13,7 +13,9 @@
 
 ## 发布新版本
 
-先更新 `Info.plist` 中的 `CFBundleShortVersionString` 和 `CFBundleVersion`，例如从 0.1.9（10）升至 0.1.10（11）。Sparkle 根据递增的构建号判断新旧。保持应用标识、发布证书和更新公钥不变。
+先更新 `Info.plist` 中的 `CFBundleShortVersionString` 和 `CFBundleVersion`。Sparkle 根据递增的构建号判断新旧。保持应用标识、发布证书和更新公钥不变。
+
+用本版内容替换仓库根目录的 [CHANGELOG.md](../CHANGELOG.md)。首行写 `# 轻贴 x.y.z`，版本号与 `CFBundleShortVersionString` 一致。每条独占一行，格式为 `- **标题**　说明`，标题后使用全角空格。应用内的「更新日志」、Sparkle 更新提示和 GitHub Release 共用这份文案。只保留当前版本的说明，旧版记录留在对应的 GitHub Release。
 
 | 模式 | 结果 |
 | --- | --- |

@@ -8,6 +8,24 @@ case "${1:-}" in
   *) echo "Usage: $0 [--stage]" >&2; exit 2 ;;
 esac
 
+version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
+if ! awk -v heading="# 轻贴 $version" '
+  NR == 1 { if ($0 != heading) exit 1; next }
+  NR == 2 { if ($0 != "") exit 1; next }
+  /^- \*\*[^*]+\*\*　/ {
+    if ($0 ~ /^- \*\*([[:space:]]|　)*\*\*　/) exit 1
+    sub(/^- \*\*[^*]+\*\*　/, "")
+    if ($0 ~ /^([[:space:]]|　)*$/) exit 1
+    entries++
+    next
+  }
+  { exit 1 }
+  END { if (entries == 0) exit 1 }
+' CHANGELOG.md; then
+  echo "CHANGELOG.md 须以「# 轻贴 $version」开头，空一行后列出本版本的更新条目。" >&2
+  exit 1
+fi
+
 pin="$HOME/Library/Application Support/HyPaste/Signing/identity.sha1"
 keychain="$HOME/Library/Keychains/login.keychain-db"
 identity=${SIGNING_IDENTITY:-}
@@ -44,7 +62,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swift Scripts/icon.swift
 iconutil --convert icns .build/QingTie.iconset --output "$app/Contents/Resources/QingTie.icns"
 cp Info.plist "$app/Contents/"
-install -m 755 "$(swift build -c release --show-bin-path)/QuickPaste" "$app/Contents/MacOS/"
+cp CHANGELOG.md "$app/Contents/Resources/"
+executable="$app/Contents/MacOS/QuickPaste"
+install -m 755 "$(swift build -c release --show-bin-path)/QuickPaste" "$executable"
+# Remove the linker's signature before stripping the packaged copy and signing the bundle.
+/usr/bin/codesign --remove-signature "$executable"
+/usr/bin/strip -x "$executable"
 
 if [[ -n "${HYPASTE_SPARKLE:-}" ]]; then
   mkdir -p "$app/Contents/Frameworks"

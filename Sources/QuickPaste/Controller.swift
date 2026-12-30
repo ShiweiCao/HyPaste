@@ -40,15 +40,53 @@ final class ThumbnailAsset {
 }
 
 struct ReturnPoint {
-  let filter: Filter, items: [Entry], selected: [String], list: Bool, offset: NSPoint
+  var filter: Filter
+  var items: [Entry]
+  let selected: [String], list: Bool, offset: NSPoint
+  let searchDisplay: SearchDisplay
+  var needsReload = false
+}
+struct SearchDisplay {
+  var query = ""
+  var excerpts: [String: String] = [:]
+}
+enum PrivateUnlockChoice: Int, CaseIterable {
+  case fiveMinutes = 5
+  case thirtyMinutes = 30
+  case oneHour = 60
+  case sixHours = 360
+  case session = 0
+  case custom = -1
+
+  static let customRange = 1...(Int.max / 60)
+
+  var title: String {
+    switch self {
+    case .fiveMinutes: "5 分钟"
+    case .thirtyMinutes: "30 分钟"
+    case .oneHour: "1 小时"
+    case .sixHours: "6 小时"
+    case .session: "永久"
+    case .custom: "自定义分钟…"
+    }
+  }
+}
+private final class CachedEntryDetails {
+  let value: EntryDetails
+  init(_ value: EntryDetails) { self.value = value }
 }
 final class Controller: NSObject, ObservableObject {
+  static let retentionDaysRange = 1...Int.max
+  static let storageMBRange = 1...100_000
+  private static let openShortcutFailureHint = "唤起快捷键不可用，请在设置中更换"
+
   let db: Store, clip: Clipboard, prefs: UserDefaults, test: Bool
   let io = DispatchQueue(label: "qing.history", qos: .userInitiated)
   let media = OperationQueue()
   let cache = NSCache<NSString, ThumbnailAsset>()
+  private let detailsCache = NSCache<NSString, CachedEntryDetails>()
   let temp: URL
-  let shortcuts = Shortcuts()
+  let shortcuts: Shortcuts
   let links = LinkPreviews()
   #if HYPASTE_RELEASE
     var updates: AppUpdates?
@@ -66,6 +104,7 @@ final class Controller: NSObject, ObservableObject {
   var timer: Timer?
   private var authentication: LAContext?
   private var privacyTimer: Timer?
+  private var privateTagAccess: PrivateTagAccess?
   @Published private(set) var privateUnlockStart: TimeInterval?
   var pendingSamples = 0
   var task: DispatchWorkItem?
@@ -78,19 +117,33 @@ final class Controller: NSObject, ObservableObject {
   var drag: Entry?
   var dialog = false
   var session = 0
-  var shortcutFailed = false
+  @Published private(set) var shortcutRecording: ShortcutRecording?
+  @Published private(set) var shortcutFailures: Set<ShortcutAction> = []
   var canLoad = true
   var loading = false
   @Published var list: Bool
-  @Published var filter = Filter()
+  @Published var cardSize: CardSize {
+    didSet { prefs.set(cardSize.rawValue, forKey: "cardPreset") }
+  }
+  @Published var filter = Filter() {
+    didSet {
+      if oldValue.hasFacets != filter.hasFacets { panel.adjustForAccessoryRows() }
+    }
+  }
+  @Published private(set) var searchDisplay = SearchDisplay()
   @Published var items: [Entry] = []
   @Published var selected: [String] = []
   @Published var back: ReturnPoint?
-  @Published var anchor: Entry?
+  @Published var anchor: Entry? {
+    didSet {
+      if (oldValue == nil) != (anchor == nil) { panel.adjustForAccessoryRows() }
+    }
+  }
   @Published var preview: Entry?
   @Published var largeText = ""
   @Published var quickURL: URL?
   @Published var tags: [String] = []
+  @Published var tagColors: [String: TagColor] = [:]
   @Published var sources: [String] = []
   @Published var devices: [String: String] = [:]
   @Published var hint = ""
@@ -98,13 +151,17 @@ final class Controller: NSObject, ObservableObject {
   @Published var done: [Entry] = []
   @Published var cloud = false
   @Published var syncStatus = "仅本机"
-  @Published var settings = false
+  @Published var settings = false {
+    didSet { if !settings { cancelShortcutRecording() } }
+  }
+  private(set) var opensSyncSettings = false
   @Published var fileProgress: Progress?
   @Published var revision = 0
   var current: Entry? { items.first { $0.id == selected.last } }
   var chosen: [Entry] { selected.compactMap { id in items.first { $0.id == id } } }
   init(root: URL, test: Bool) throws {
     self.test = test
+    shortcuts = Shortcuts(live: !test)
     db = try Store(root)
     if test { db.machine = "测试 Mac" }
     temp = try directory(root.appendingPathComponent("Working"))
@@ -112,18 +169,28 @@ final class Controller: NSObject, ObservableObject {
     where UUID(uuidString: url.lastPathComponent) != nil { try? fm.removeItem(at: url) }
     prefs = test ? UserDefaults(suiteName: uuid())! : .standard
     prefs.register(defaults: [
-      "days": 90, "mb": 2048, "hot": "V", "next": "V", "images": true, "privateMinutes": 5,
+      "days": 90, "mb": 2048, "images": true, "privateMinutes": 5,
+      "recordsRemoteClipboard": true,
     ])
     list = prefs.bool(forKey: "list")
+    cardSize = CardSize(rawValue: prefs.string(forKey: "cardPreset") ?? "") ?? .medium
     clip = Clipboard(test ? NSPasteboard.withUniqueName() : .general)
     super.init()
     syncEpoch = prefs.integer(forKey: "epoch")
     media.maxConcurrentOperationCount = 2
     cache.totalCostLimit = 12 * MiB
+    detailsCache.countLimit = 64
     panel = Panel(self)
     applySettings()
     if !test {
-      Shortcuts.callback = { [weak self] id in if id == 1 { self?.toggle() } else { self?.next() } }
+      shortcuts.onPress = { [weak self] action in
+        guard let self, self.shortcutRecording == nil else { return }
+        switch action {
+        case .open: self.toggle()
+        case .next: self.next()
+        case .copyWithoutHistory: self.copyWithoutHistory()
+        }
+      }
       if prefs.bool(forKey: "cloud") { resumeDrive() }
       cleanup()
     }
@@ -144,13 +211,14 @@ final class Controller: NSObject, ObservableObject {
         $0 == "," || $0 == "，" || $0.isWhitespace
       }).map(String.init))
     clip.skipCodes = prefs.bool(forKey: "otp")
+    clip.recordsRemote = prefs.bool(forKey: "recordsRemoteClipboard")
     io.async { self.db.images = self.prefs.bool(forKey: "images") }
-    shortcutFailed = !test && !shortcuts.bind(1, key: prefs.string(forKey: "hot") ?? "V")
-    if shortcutFailed {
-      hint = "唤起快捷键已被占用，请从菜单栏打开设置更换"
-      onMenu?()
-    }
-    bindQueue()
+    refreshShortcuts()
+  }
+  func setRecordsRemoteClipboard(_ enabled: Bool) {
+    prefs.set(enabled, forKey: "recordsRemoteClipboard")
+    clip.recordsRemote = enabled
+    objectWillChange.send()
   }
   func pause(_ minutes: Int) {
     suspended = minutes > 0 ? Date().addingTimeInterval(Double(minutes * 60)) : nil
@@ -160,6 +228,7 @@ final class Controller: NSObject, ObservableObject {
     objectWillChange.send()
   }
   func poll() {
+    if observeCopyWithoutHistory() { return }
     if let until = suspended {
       if until <= Date() { pause(0) }
       return
@@ -168,7 +237,7 @@ final class Controller: NSObject, ObservableObject {
     let front = test ? nil : NSWorkspace.shared.frontmostApplication
     let bundle = front?.bundleIdentifier ?? ""
     guard let snap = clip.sample(source: bundle) else { return }
-    let e = Entry(source: front?.localizedName ?? "未知来源", bundle: bundle, title: snap.linkTitle)
+    let e = snap.entry(source: front?.localizedName, bundle: bundle)
     pendingSamples += 1
     io.async {
       defer { DispatchQueue.main.async { self.pendingSamples -= 1 } }
@@ -181,8 +250,11 @@ final class Controller: NSObject, ObservableObject {
   }
   func trim() throws {
     try db.trim(
-      days: max(1, prefs.integer(forKey: "days")),
-      bytes: max(1, min(100000, prefs.integer(forKey: "mb"))) * MiB)
+      days: historyLimit("days", in: Self.retentionDaysRange),
+      bytes: historyLimit("mb", in: Self.storageMBRange) * MiB)
+  }
+  func historyLimit(_ key: String, in range: ClosedRange<Int>) -> Int {
+    min(range.upperBound, max(range.lowerBound, prefs.integer(forKey: key)))
   }
   func cleanup() { perform { try self.trim() } }
   func failure(_ error: Error) {
@@ -200,12 +272,17 @@ final class Controller: NSObject, ObservableObject {
     scheduleSync()
   }
   func toggle() { if panel.isVisible { close() } else { show() } }
+  func openSettings(sync: Bool = false) {
+    opensSyncSettings = sync
+    settings = true
+    if panel.isVisible { panel.present(list) } else { show() }
+  }
   func show() {
     searchClicked = false
     session += 1
     pasteAuthorized = Recipient.authorized
     recipient = test ? nil : Recipient()
-    hint = shortcutFailed ? "快捷键冲突，请从设置中更换唤起键" : ""
+    hint = shortcutFailures.contains(.open) ? Self.openShortcutFailureHint : ""
     panel.present(list)
     reload()
   }
@@ -213,6 +290,7 @@ final class Controller: NSObject, ObservableObject {
     cancelAuthentication()
     panel.orderOut(nil)
     settings = false
+    opensSyncSettings = false
     recipient = nil
     clearResults()
     filter = Filter()
@@ -220,6 +298,8 @@ final class Controller: NSObject, ObservableObject {
 
   // A tab change invalidates pending reads, but leaves the unlock deadline alone.
   private func clearResults() {
+    panel.dismissImageHover()
+    revokePrivateTags()
     hidePrivateTip()
     searchClicked = false
     session += 1
@@ -234,11 +314,14 @@ final class Controller: NSObject, ObservableObject {
     back = nil
     anchor = nil
     items = []
+    searchDisplay = SearchDisplay()
     selected = []
     tags = []
+    tagColors = [:]
     sources = []
     devices = [:]
     cache.removeAllObjects()
+    detailsCache.removeAllObjects()
   }
   func layout() {
     list.toggle()
@@ -254,12 +337,19 @@ final class Controller: NSObject, ObservableObject {
     filter = f
     reload()
   }
+  func filterSource(_ entry: Entry) {
+    let source = entry.displaySource
+    guard canAccess(entry), !source.isEmpty, source != filter.source else { return }
+    filter.source = source
+    reload()
+  }
   func reload(reset: Bool = true, more: Bool = false) {
     if filter.privateOnly && !privateUnlocked {
       lockPrivate()
       return
     }
     if more && (loading || !canLoad) { return }
+    if !more { panel.dismissImageHover() }
     generation += 1
     let version = generation
     let criteria = filter
@@ -272,6 +362,7 @@ final class Controller: NSObject, ObservableObject {
       guard let self else { return }
       do {
         let rows = try self.db.find(criteria, limit: limit, offset: offset)
+        let excerpts = (try? self.db.searchExcerpts(in: rows, for: criteria.query)) ?? [:]
         let meta = try self.db.catalog(locked: criteria.privateOnly)
         DispatchQueue.main.async {
           guard version == self.generation else { return }
@@ -284,10 +375,15 @@ final class Controller: NSObject, ObservableObject {
           self.tags = meta.0
           self.sources = meta.1
           self.devices = meta.2
+          self.tagColors = meta.3
           if more {
+            if self.searchDisplay.query == criteria.query && !excerpts.isEmpty {
+              self.searchDisplay.excerpts.merge(excerpts, uniquingKeysWith: { _, fresh in fresh })
+            }
             self.items += rows
             return
           }
+          self.searchDisplay = SearchDisplay(query: criteria.query, excerpts: excerpts)
           self.items = rows
           if reset { self.selected = wanted.map { [$0.id] } ?? [] }
           self.selected = self.selected.filter { id in rows.contains { $0.id == id } }
@@ -344,7 +440,7 @@ final class Controller: NSObject, ObservableObject {
     if back == nil {
       back = ReturnPoint(
         filter: filter, items: items, selected: selected, list: list,
-        offset: scroll?.contentView.bounds.origin ?? .zero)
+        offset: scroll?.contentView.bounds.origin ?? .zero, searchDisplay: searchDisplay)
     }
     anchor = e
     apply(Filter(privateOnly: e.locked))
@@ -361,9 +457,11 @@ final class Controller: NSObject, ObservableObject {
     anchor = nil
     self.back = nil
     filter = back.filter
+    searchDisplay = back.searchDisplay
     items = back.items
     selected = back.selected
     canLoad = true
+    if back.needsReload { reload(reset: false) }
     if list != back.list {
       list = back.list
       prefs.set(list, forKey: "list")
@@ -381,6 +479,7 @@ final class Controller: NSObject, ObservableObject {
       largeText = ""
     } else if settings {
       settings = false
+      opensSyncSettings = false
       applySettings()
       cleanup()
       panel.present(list)
@@ -393,21 +492,58 @@ final class Controller: NSObject, ObservableObject {
       close()
     }
   }
-  var privateMinutes: Int {
-    get { min(60, max(1, prefs.integer(forKey: "privateMinutes"))) }
-    set {
-      let wasUnlocked = privateUnlocked
-      prefs.set(min(60, max(1, newValue)), forKey: "privateMinutes")
-      objectWillChange.send()
-      guard privateUnlockStart != nil else { return }
-      if wasUnlocked { schedulePrivacyLock() } else { lockPrivate() }
+  private var legacyPrivateMinutes: Int { min(60, max(1, prefs.integer(forKey: "privateMinutes"))) }
+
+  var privateUnlockChoice: PrivateUnlockChoice {
+    if let raw = prefs.object(forKey: "privateUnlockChoice") as? Int,
+      let choice = PrivateUnlockChoice(rawValue: raw)
+    {
+      return choice
     }
+    return PrivateUnlockChoice(rawValue: legacyPrivateMinutes) ?? .custom
+  }
+  var privateCustomMinutes: Int {
+    let minutes = prefs.integer(forKey: "privateCustomMinutes")
+    return PrivateUnlockChoice.customRange.contains(minutes) ? minutes : legacyPrivateMinutes
+  }
+  func setPrivateUnlockChoice(_ choice: PrivateUnlockChoice, customMinutes: Int? = nil) {
+    let wasUnlocked = privateUnlocked
+    if choice == .custom {
+      guard let minutes = customMinutes, PrivateUnlockChoice.customRange.contains(minutes) else {
+        return
+      }
+      prefs.set(minutes, forKey: "privateCustomMinutes")
+    }
+    prefs.set(choice.rawValue, forKey: "privateUnlockChoice")
+    revokePrivateTags()
+    objectWillChange.send()
+    guard privateUnlockStart != nil else { return }
+    if wasUnlocked { schedulePrivacyLock() } else { lockPrivate() }
   }
   private var remainingPrivateTime: TimeInterval {
     guard let start = privateUnlockStart else { return 0 }
-    return start + Double(privateMinutes * 60) - ProcessInfo.processInfo.systemUptime
+    let choice = privateUnlockChoice
+    if choice == .session { return .infinity }
+    let minutes = choice == .custom ? privateCustomMinutes : choice.rawValue
+    return Double(minutes) * 60 - (ProcessInfo.processInfo.systemUptime - start)
   }
   var privateUnlocked: Bool { remainingPrivateTime > 0 }
+  func canManageTag(_ tag: CustomTag) -> Bool {
+    panel.isVisible && !settings && filter.privateOnly == tag.locked
+      && (!tag.locked || privateUnlocked) && tags.contains(tag.name)
+  }
+  func permitTag(_ tag: CustomTag) -> TagPermit? {
+    guard canManageTag(tag) else { return nil }
+    guard tag.locked else { return TagPermit() }
+    let access = privateTagAccess ?? PrivateTagAccess()
+    privateTagAccess = access
+    let now = ProcessInfo.processInfo.systemUptime
+    return TagPermit(access: access, deadline: now + remainingPrivateTime)
+  }
+  private func revokePrivateTags() {
+    privateTagAccess?.revoke()
+    privateTagAccess = nil
+  }
   var onPrivateTab: Bool { filter.privateOnly && filter.tag.isEmpty }
   var privateTabHelp: String? {
     onPrivateTab && privateUnlocked ? "再次点击上锁" : nil
@@ -472,12 +608,15 @@ final class Controller: NSObject, ObservableObject {
 
   private func schedulePrivacyLock() {
     privacyTimer?.invalidate()
+    privacyTimer = nil
     let remaining = remainingPrivateTime
     guard remaining > 0 else {
       lockPrivate()
       return
     }
-    let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+    guard remaining.isFinite else { return }
+    // Keep the interval representable by the run loop even for the largest custom duration.
+    let timer = Timer(timeInterval: min(remaining, 86400), repeats: false) { [weak self] _ in
       guard let self else { return }
       if self.privateUnlocked { self.schedulePrivacyLock() } else { self.lockPrivate() }
     }
@@ -488,6 +627,7 @@ final class Controller: NSObject, ObservableObject {
 
   func lockPrivate() {
     cancelAuthentication()
+    revokePrivateTags()
     privacyTimer?.invalidate()
     privacyTimer = nil
     privateUnlockStart = nil
@@ -497,6 +637,21 @@ final class Controller: NSObject, ObservableObject {
     hint = ""
   }
 
+  @MainActor func legacyDetails(_ e: Entry) async -> EntryDetails? {
+    guard canAccess(e) else { return nil }
+    let key = e.hash as NSString
+    if let cached = detailsCache.object(forKey: key) { return cached.value }
+    let ticket = session
+    let value = await withCheckedContinuation { resume in
+      io.async(execute: DispatchWorkItem {
+        let payload = try? self.db.payload(e)
+        resume.resume(returning: payload.flatMap { EntryDetails.make($0, kind: e.kind) })
+      })
+    }
+    guard session == ticket, canAccess(e), let value else { return nil }
+    detailsCache.setObject(CachedEntryDetails(value), forKey: key)
+    return value
+  }
   func read(_ e: Entry, _ body: @escaping (Payload) throws -> Void) {
     guard canAccess(e) else { return }
     let ticket = session
@@ -562,6 +717,7 @@ final class Controller: NSObject, ObservableObject {
   }
   func paste(_ records: [Entry], mode: String = "", viaQueue: Bool = false) {
     guard !records.isEmpty, records.allSatisfy(canAccess) else { return }
+    panel.dismissImageHover()
     let ticket = session
     let target = viaQueue && !panel.isVisible ? Recipient() : recipient
     perform {
@@ -620,10 +776,14 @@ final class Controller: NSObject, ObservableObject {
     }
   }
   func toast(_ message: String) {
+    toast(message, duration: 2)
+  }
+  func toast(_ message: String, duration: TimeInterval) {
     let note = NSPanel(
       contentRect: NSRect(x: 0, y: 0, width: 300, height: 48),
       styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
     note.level = .floating
+    note.ignoresMouseEvents = true
     note.isOpaque = false
     note.backgroundColor = .clear
     note.contentView = NSHostingView(
@@ -631,14 +791,94 @@ final class Controller: NSObject, ObservableObject {
         .regularMaterial, in: Capsule()))
     note.center()
     note.orderFrontRegardless()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { note.orderOut(nil) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration) { note.orderOut(nil) }
   }
-  func bindQueue() {
-    if test { return }
-    shortcuts.unbind(2)
-    if !queue.isEmpty && !shortcuts.bind(2, key: prefs.string(forKey: "next") ?? "V") {
-      hint = "队列快捷键冲突，请在设置中更换"
+  func shortcut(_ action: ShortcutAction) -> Shortcut? { action.shortcut(in: prefs) }
+
+  func shortcutMenuSuffix(_ action: ShortcutAction) -> String {
+    guard !shortcutFailures.contains(action), let shortcut = shortcut(action) else { return "" }
+    return "     " + shortcut.display
+  }
+
+  private func refreshShortcuts() {
+    if !test && shortcutRecording == nil {
+      for action in ShortcutAction.allCases { refreshShortcut(action) }
     }
+    onMenu?()
+  }
+
+  private func refreshShortcut(_ action: ShortcutAction) {
+    let value = action == .next && queue.isEmpty ? nil : shortcut(action)
+    let failed = !shortcuts.bind(action, value)
+    if failed != shortcutFailures.contains(action) {
+      if failed { shortcutFailures.insert(action) } else { shortcutFailures.remove(action) }
+    }
+    if action == .open, !failed, hint == Self.openShortcutFailureHint { hint = "" }
+  }
+
+  func beginShortcutRecording(_ action: ShortcutAction, modifiers: NSEvent.ModifierFlags) {
+    guard settings else { return }
+    shortcuts.unbindAll()
+    shortcutRecording = ShortcutRecording(action: action, modifiers: modifiers)
+  }
+
+  func cancelShortcutRecording() {
+    guard shortcutRecording != nil else { return }
+    shortcutRecording = nil
+    refreshShortcuts()
+  }
+
+  func clearShortcut(_ action: ShortcutAction) {
+    action.save(nil, in: prefs)
+    if shortcutRecording != nil {
+      cancelShortcutRecording()
+    } else {
+      objectWillChange.send()
+      refreshShortcuts()
+    }
+  }
+
+  func recordShortcutEvent(_ event: NSEvent) -> Bool {
+    guard var recording = shortcutRecording else { return false }
+    let modifiers = event.modifierFlags.intersection(Shortcut.modifiers)
+    switch event.type {
+    case .flagsChanged:
+      if modifiers != recording.modifiers { shortcutRecording?.modifiers = modifiers }
+      return true
+    case .keyUp: return true
+    case .keyDown: break
+    default: return false
+    }
+    if event.keyCode == 53 {
+      cancelShortcutRecording()
+      return true
+    }
+    if event.keyCode == 48, modifiers.subtracting(.shift).isEmpty {
+      cancelShortcutRecording()
+      return false
+    }
+    guard !event.isARepeat else { return true }
+    recording.modifiers = modifiers
+    let choice = Shortcut(event.keyCode, modifiers)
+    if let problem = choice.problem {
+      recording.problem = problem
+    } else if let other = ShortcutAction.allCases.first(where: {
+      $0 != recording.action && shortcut($0) == choice
+    }) {
+      recording.problem = "这个快捷键已用于“\(other.title)”。"
+    } else if !test && !shortcuts.bind(recording.action, choice) {
+      recording.problem = "这个快捷键已被系统或其他应用占用。"
+    } else {
+      recording.action.save(choice, in: prefs)
+      cancelShortcutRecording()
+      return true
+    }
+    shortcutRecording = recording
+    return true
+  }
+
+  func bindQueue() {
+    if !test && shortcutRecording == nil { refreshShortcut(.next) }
     onMenu?()
   }
   func next() { if let first = queue.first { paste([first], viaQueue: true) } }
@@ -651,6 +891,7 @@ final class Controller: NSObject, ObservableObject {
     bindQueue()
   }
   func showPreview(_ e: Entry, systemQuickLook: Bool = false) {
+    panel.dismissImageHover()
     read(e) { p in
       if e.kind == .files
         && (systemQuickLook || p.names.count != 1
@@ -709,19 +950,26 @@ final class Controller: NSObject, ObservableObject {
   }
 }
 extension Store {
-  func catalog(locked: Bool) throws -> ([String], [String], [String: String]) {
+  func catalog(locked: Bool) throws -> ([String], [String], [String: String], [String: TagColor]) {
     let n = locked ? 1 : 0
-    let sources = try rows("SELECT DISTINCT source FROM events WHERE locked=? ORDER BY source", [n])
+    let sources = try rows(
+      "SELECT DISTINCT \(Self.displaySourceColumn) AS label FROM events WHERE locked=? ORDER BY label",
+      [n])
     { $0.string() }
     let devices = try rows("SELECT info FROM events WHERE locked=? GROUP BY device", [n]) {
       try unpack($0.data()) as Entry
     }
     let tags = try rows(
-      "SELECT DISTINCT tag FROM tags JOIN events ON tags.event=events.id WHERE locked=? ORDER BY tag",
-      [n]
-    ) { $0.string() }
+      """
+      SELECT scoped.tag, COALESCE(tagColors.color,'') FROM (
+        SELECT DISTINCT tags.tag FROM tags JOIN events ON tags.event=events.id WHERE events.locked=?
+      ) scoped LEFT JOIN tagColors ON tagColors.locked=? AND tagColors.tag=scoped.tag
+      ORDER BY scoped.tag
+      """, [n, n]
+    ) { ($0.string(), TagColor(rawValue: $0.string(1))) }
     return (
-      tags, sources, Dictionary(uniqueKeysWithValues: devices.map { ($0.device, $0.machine) })
+      tags.map(\.0), sources, Dictionary(uniqueKeysWithValues: devices.map { ($0.device, $0.machine) }),
+      Dictionary(tags.compactMap { name, color in color.map { (name, $0) } }, uniquingKeysWith: { first, _ in first })
     )
   }
 }

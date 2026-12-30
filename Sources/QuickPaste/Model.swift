@@ -37,6 +37,7 @@ struct FileRef: Codable {
   let identity: Data?
   let size: Int
   let folder: Bool
+  let recordedSize: Bool?
   static func token(_ url: URL) -> Data? {
     guard
       let id = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
@@ -50,6 +51,7 @@ struct FileRef: Codable {
     let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
     size = info?.fileSize ?? 0
     folder = info?.isDirectory ?? false
+    recordedSize = info?.fileSize != nil
   }
   func resolve() throws -> URL {
     let original = URL(fileURLWithPath: path)
@@ -157,7 +159,94 @@ struct Payload: Codable {
     }
   }
 }
+struct EntryDetails: Codable, Equatable {
+  var characters: Int?
+  var lines: Int?
+  var files: FileDetails?
+
+  static func supports(_ kind: Kind) -> Bool {
+    kind == .text || kind == .rich || kind == .code || kind == .files
+  }
+  static func make(_ payload: Payload, kind: Kind) -> Self? {
+    if kind == .files { return Self(files: FileDetails(payload)) }
+    return text(payload.text, kind: kind)
+  }
+  static func text(_ text: String, kind: Kind) -> Self? {
+    guard supports(kind), kind != .files else { return nil }
+    if kind == .code {
+      var characters = 0
+      var breaks = 0
+      for character in text {
+        characters += 1
+        if character.isNewline { breaks += 1 }
+      }
+      let lines = breaks + (text.last?.isNewline == false ? 1 : 0)
+      return Self(characters: characters, lines: lines)
+    }
+    return Self(characters: text.count)
+  }
+  var label: String? {
+    guard let characters else { return nil }
+    return lines.map { "\($0) 行 · \(characters) 字" } ?? "\(characters) 字"
+  }
+}
+struct FileDetails: Codable, Equatable {
+  let count: Int
+  let folders: Int
+  let type: String?
+  let bytes: Int?
+
+  init(_ payload: Payload) {
+    count = payload.files.count + payload.copies.count
+    folders = payload.files.filter(\.folder).count
+    var types = Set<String>()
+    var total: Int? = 0
+    func add(_ name: String, _ size: Int?) {
+      types.insert((name as NSString).pathExtension.lowercased())
+      if let size, size >= 0, let value = total {
+        let sum = value.addingReportingOverflow(size)
+        total = sum.overflow ? nil : sum.partialValue
+      } else {
+        total = nil
+      }
+    }
+    for ref in payload.files where !ref.folder {
+      add(ref.path, (ref.recordedSize ?? (ref.size > 0)) ? ref.size : nil)
+    }
+    for copy in payload.copies { add(copy.name, copy.data.count) }
+    let extensionName = types.count == 1 ? types.first : nil
+    type = extensionName.flatMap { (1...10).contains($0.count) ? $0.uppercased() : nil }
+    bytes = count == folders ? nil : total
+  }
+
+  var label: String {
+    let files = count - folders
+    if folders == count { return "\(folders) 个文件夹" }
+    if folders > 0 { return "\(files) 个文件 · \(folders) 个文件夹" }
+    return [type, "\(files) 个文件"].compactMap { $0 }.joined(separator: " · ")
+  }
+  var sizeLabel: String? {
+    bytes.map { value in
+      let size = ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
+      return folders > 0 ? "文件 \(size)" : size
+    }
+  }
+}
+
+enum EntrySource {
+  static let remote = "来自其他设备"
+  static let unknown = "未知来源"
+  static let loginWindow = "loginwindow"
+  static let loginWindowBundle = "com.apple.loginwindow"
+
+  static func isLoginWindow(_ value: String) -> Bool {
+    let value = value.lowercased()
+    return value == loginWindow || value == loginWindowBundle
+  }
+}
+
 struct Entry: Codable, Identifiable, Equatable {
+  static let previewLimit = 640
   var id = uuid()
   var hash = ""
   var kind: Kind = .text
@@ -179,15 +268,93 @@ struct Entry: Codable, Identifiable, Equatable {
   var version = 0
   var author = ""
   var shared = false
+  var details: EntryDetails?
+  var isRemoteClipboard: Bool { source == EntrySource.remote && bundle.isEmpty }
+  var displaySource: String {
+    EntrySource.isLoginWindow(source) || EntrySource.isLoginWindow(bundle)
+      ? EntrySource.unknown : source
+  }
+  var sourceBundle: String? {
+    guard !bundle.isEmpty, !EntrySource.isLoginWindow(bundle), !EntrySource.isLoginWindow(source)
+    else { return nil }
+    return bundle
+  }
   var output: String { Swatch(preview)?.output(format) ?? preview }
   var caption: String { title.isEmpty ? (preview.isEmpty ? kind.rawValue : output) : title }
+
+  var isShortToken: Bool {
+    guard kind == .text else { return false }
+    let bytes = preview.utf8.prefix(19)
+    guard (2...18).contains(bytes.count), bytes.first != 45, bytes.last != 45 else { return false }
+    var digit = false
+    var separator = false
+    for byte in bytes {
+      switch byte {
+      case 48...57: digit = true
+      case 65...90: break
+      case 45 where !separator: break
+      default: return false
+      }
+      separator = byte == 45
+    }
+    return digit
+  }
+
+  func relativeTime(now: Date = Date(), calendar: Calendar = .current) -> String {
+    let today = calendar.startOfDay(for: now)
+    if time >= today {
+      let seconds = max(0, Int(now.timeIntervalSince(time)))
+      if seconds < 60 { return "刚刚" }
+      if seconds < 3600 { return "\(seconds / 60) 分钟前" }
+      return "\(seconds / 3600) 小时前"
+    }
+    let day = calendar.startOfDay(for: time)
+    if let days = calendar.dateComponents([.day], from: day, to: today).day, days == 1 || days == 2 {
+      let clock = calendar.dateComponents([.hour, .minute], from: time)
+      let prefix = days == 1 ? "昨天" : "前天"
+      return prefix + String(format: " %02d:%02d", clock.hour ?? 0, clock.minute ?? 0)
+    }
+    return time.formatted(date: .numeric, time: .omitted)
+  }
 }
 struct Filter: Equatable {
+  enum Facet { case kind, source, device, day, manual }
   var query = "", tag = "", source = "", device = ""
   var kind: Kind?
   var day: Date?
   var favorites = false, privateOnly = false
   var manual = false
+
+  var hasFacets: Bool { kind != nil || !source.isEmpty || !device.isEmpty || day != nil || manual }
+
+  mutating func remove(_ facet: Facet) {
+    switch facet {
+    case .kind: kind = nil
+    case .source: source = ""
+    case .device: device = ""
+    case .day: day = nil
+    case .manual: manual = false
+    }
+  }
+}
+enum SearchMatch {
+  static func range(
+    in text: String, query: String, within bounds: Range<String.Index>? = nil
+  ) -> Range<String.Index>? {
+    guard !query.isEmpty else { return nil }
+    guard let match = text.range(of: query, options: .caseInsensitive, range: bounds),
+      !match.isEmpty
+    else { return nil }
+    return match
+  }
+  static func excerpt(in text: String, around match: Range<String.Index>) -> String {
+    let context = text[..<match.lowerBound].suffix(10)
+    let start = context.lastIndex(where: \.isNewline).map { text.index(after: $0) }
+      ?? context.startIndex
+    let end = text.index(match.upperBound, offsetBy: 128, limitedBy: text.endIndex) ?? text.endIndex
+    return (start == text.startIndex ? "" : "…") + String(text[start..<end])
+      + (end == text.endIndex ? "" : "…")
+  }
 }
 struct Swatch {
   let original: String

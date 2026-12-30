@@ -1,13 +1,43 @@
 import QuickLook
 import SwiftUI
 
+enum CardSize: String, CaseIterable {
+  case small, medium, large
+
+  var size: NSSize {
+    switch self {
+    case .small: NSSize(width: 176, height: 220)
+    case .medium: NSSize(width: 212, height: 266)
+    case .large: NSSize(width: 256, height: 320)
+    }
+  }
+  var title: String {
+    switch self {
+    case .small: "小"
+    case .medium: "中"
+    case .large: "大"
+    }
+  }
+}
+
 final class Panel: NSPanel, NSWindowDelegate {
+  static let heightReduction: CGFloat = 46
+  static let minimumSize = NSSize(width: 720, height: 314)
+  // The toolbar and the card area's top and bottom margins.
+  static let cardChromeHeight: CGFloat = 88
+  static let locationHeight: CGFloat = 28
+  static let facetHeight: CGFloat = 29
   unowned let model: Controller
+  private(set) var commandHeld = false
+  private var imageHoverOwner: ObjectIdentifier?
+  private var imageHoverWork: DispatchWorkItem?
+  private(set) var imageHoverWindow: NSPanel?
+  weak var shortcutRecorder: ShortcutRecorderControl?
   override var canBecomeKey: Bool { !model.test }
   init(_ model: Controller) {
     self.model = model
     super.init(
-      contentRect: NSRect(x: 0, y: 0, width: 1100, height: 400),
+      contentRect: NSRect(x: 0, y: 0, width: 1180, height: 354),
       styleMask: [.nonactivatingPanel, .borderless, .resizable], backing: .buffered, defer: false)
     isOpaque = false
     backgroundColor = .clear
@@ -17,18 +47,20 @@ final class Panel: NSPanel, NSWindowDelegate {
     collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
     isMovableByWindowBackground = true
     hasShadow = true
-    minSize = NSSize(width: 720, height: 360)
+    minSize = Self.minimumSize
     contentView = NSHostingView(rootView: Home(m: model))
     delegate = self
   }
-  func present(_ list: Bool) {
-    let bounds =
-      (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?
+  private var screenBounds: NSRect {
+    (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?
       .visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-    let key = list ? "listSize" : "cardSize"
-    var size = NSSizeFromString(model.prefs.string(forKey: key) ?? "")
-    if size.width < 720 { size = NSSize(width: list ? 880 : 1180, height: list ? 530 : 400) }
-    if model.settings { size = NSSize(width: 830, height: 590) }
+  }
+  func present(_ list: Bool) {
+    showShortcutHints(false)
+    dismissImageHover()
+    let bounds = screenBounds
+    updateMinimum(list: list)
+    let size = model.settings ? NSSize(width: 830, height: 590) : size(forList: list)
     let w = min(size.width, bounds.width - 32)
     let h = min(size.height, bounds.height - 32)
     let y = list || model.settings ? bounds.midY - h / 2 : bounds.minY + 16
@@ -45,18 +77,143 @@ final class Panel: NSPanel, NSWindowDelegate {
       if !self.model.settings { self.makeFirstResponder(self.model.search) }
     }
   }
+  private func sizeKey(_ list: Bool) -> String { list ? "listPanelSize" : "cardPanelSize" }
+  private var cardHeightAdjustment: CGFloat {
+    model.cardSize.size.height - CardSize.medium.size.height
+      + (model.anchor == nil ? 0 : Self.locationHeight)
+      + (model.filter.hasFacets ? Self.facetHeight : 0)
+  }
+  private var minimumCardHeight: CGFloat {
+    CardSize.medium.size.height + Self.cardChromeHeight + cardHeightAdjustment
+  }
+  private func updateMinimum(list: Bool) {
+    var minimum = Self.minimumSize
+    if !list && !model.settings { minimum.height = minimumCardHeight }
+    if minSize != minimum { minSize = minimum }
+  }
+  func size(forList list: Bool) -> NSSize {
+    let stored = model.prefs.string(forKey: sizeKey(list))
+    let legacy = stored == nil ? model.prefs.string(forKey: list ? "listSize" : "cardSize") : nil
+    var size = NSSizeFromString(stored ?? legacy ?? "")
+    if !size.width.isFinite || !size.height.isFinite || size.width < Self.minimumSize.width
+      || size.height <= 0
+    {
+      return NSSize(width: list ? 880 : 1180, height: list ? 484 : minimumCardHeight)
+    }
+    if legacy != nil { size.height -= Self.heightReduction }
+    size.height = list ? max(Self.minimumSize.height, size.height)
+      : max(minimumCardHeight, size.height + cardHeightAdjustment)
+    return size
+  }
+  func adjustForAccessoryRows() {
+    guard isVisible, !model.list, !model.settings else { return }
+    updateMinimum(list: false)
+    let bounds = screen?.visibleFrame ?? screenBounds
+    var target = frame
+    target.size.height = min(size(forList: false).height, bounds.height - 32)
+    target.origin.y = min(target.minY, bounds.maxY - 16 - target.height)
+    if target != frame { setFrame(target, display: true) }
+  }
   func windowDidEndLiveResize(_ notification: Notification) {
     if !model.settings {
-      model.prefs.set(NSStringFromSize(frame.size), forKey: model.list ? "listSize" : "cardSize")
+      var size = frame.size
+      // Store the equivalent medium, unlocated height so changes in preset retain the extra space.
+      if !model.list { size.height -= cardHeightAdjustment }
+      model.prefs.set(NSStringFromSize(size), forKey: sizeKey(model.list))
     }
   }
   func windowDidResignKey(_ notification: Notification) {
+    model.cancelShortcutRecording()
+    showShortcutHints(false)
+    dismissImageHover()
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
       guard let self, !self.isKeyWindow, self.isVisible, !self.model.dialog,
         self.model.quickURL == nil, self.model.sender == nil, !self.model.test
       else { return }
       self.model.close()
     }
+  }
+  override func orderOut(_ sender: Any?) {
+    model.cancelShortcutRecording()
+    showShortcutHints(false)
+    dismissImageHover()
+    super.orderOut(sender)
+  }
+  private func showShortcutHints(_ held: Bool) {
+    guard commandHeld != held else { return }
+    commandHeld = held
+    (model.scroll as? DeckScroll)?.render()
+  }
+  func beginImageHover(
+    _ entry: Entry, owner: ObjectIdentifier, image: @escaping () -> NSImage?
+  ) {
+    guard imageHoverOwner != owner, canHover(entry) else { return }
+    dismissImageHover()
+    imageHoverOwner = owner
+    let session = model.session
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.imageHoverOwner == owner else { return }
+      self.imageHoverWork = nil
+      guard session == self.model.session, self.canHover(entry), let asset = image() else { return }
+      self.showImageHover(asset)
+    }
+    imageHoverWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+  }
+  private func canHover(_ entry: Entry) -> Bool {
+    isVisible && (isKeyWindow || model.test) && !model.settings && !model.dialog
+      && model.preview == nil && model.quickURL == nil && model.sender == nil && model.canAccess(entry)
+  }
+  func dismissImageHover(owner: ObjectIdentifier? = nil) {
+    guard let active = imageHoverOwner, owner == nil || owner == active else { return }
+    imageHoverOwner = nil
+    imageHoverWork?.cancel()
+    imageHoverWork = nil
+    if let window = imageHoverWindow {
+      window.orderOut(nil)
+      if window.parent === self { removeChildWindow(window) }
+      (window.contentView as? NSImageView)?.image = nil
+    }
+  }
+  private func showImageHover(_ image: NSImage) {
+    guard image.size.width > 0, image.size.height > 0 else { return }
+    let bounds = screenBounds.insetBy(dx: 12, dy: 12)
+    let scale = min(min(bounds.width, 460) / image.size.width,
+      min(bounds.height, 360) / image.size.height)
+    let size = NSSize(width: max(100, image.size.width * scale), height: max(84, image.size.height * scale))
+    let cursor = NSEvent.mouseLocation
+    let x = max(bounds.minX, min(cursor.x - size.width / 2, bounds.maxX - size.width))
+    let above = cursor.y + 14
+    let y = above + size.height <= bounds.maxY ? max(bounds.minY, above)
+      : max(bounds.minY, cursor.y - size.height - 14)
+    let window = imageHoverWindow ?? makeImageHoverWindow()
+    window.appearance = effectiveAppearance
+    if let view = window.contentView as? NSImageView {
+      window.effectiveAppearance.performAsCurrentDrawingAppearance {
+        view.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+      }
+      view.image = image
+    }
+    window.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: size), display: true)
+    addChildWindow(window, ordered: .above)
+    window.orderFront(nil)
+  }
+  private func makeImageHoverWindow() -> NSPanel {
+    let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    window.ignoresMouseEvents = true
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.hasShadow = true
+    window.alphaValue = model.test ? 0 : 1
+    let view = NSImageView()
+    view.imageScaling = .scaleProportionallyUpOrDown
+    view.wantsLayer = true
+    view.layer?.cornerRadius = 10
+    view.layer?.masksToBounds = true
+    window.contentView = view
+    imageHoverWindow = window
+    return window
   }
   // Select on the first press, before SwiftUI waits for a possible double click.
   // Keep normal event dispatch for menus, drag & drop and the double-click action.
@@ -82,6 +239,26 @@ final class Panel: NSPanel, NSWindowDelegate {
     }
   }
   override func sendEvent(_ event: NSEvent) {
+    if model.shortcutRecording != nil {
+      switch event.type {
+      case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+        if event.type == .scrollWheel
+          || shortcutRecorder?.containsPoint(inWindow: event.locationInWindow) != true
+        {
+          model.cancelShortcutRecording()
+        }
+      default: break
+      }
+      if model.recordShortcutEvent(event) { return }
+    }
+    switch event.type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown:
+      dismissImageHover()
+    default: break
+    }
+    if event.type == .flagsChanged {
+      showShortcutHints(isVisible && !model.settings && event.modifierFlags.contains(.command))
+    }
     if event.type == .leftMouseDown { selectOnPress(event) }
     guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else {
       super.sendEvent(event)
@@ -108,6 +285,13 @@ final class Panel: NSPanel, NSWindowDelegate {
       return
     }
     if cmd, let text = event.charactersIgnoringModifiers {
+      if text.lowercased() == "g", flags.intersection([.control, .option, .shift]).isEmpty,
+        !model.settings, model.preview == nil, model.quickURL == nil, !model.dialog,
+        let entry = model.current
+      {
+        model.locate(entry)
+        return
+      }
       let actions = [
         "x": "cut:", "c": "copy:", "v": "paste:", "a": "selectAll:", "z": shift ? "redo:" : "undo:",
       ]
@@ -203,11 +387,14 @@ final class DeckScroll: NSScrollView {
     scrollerStyle = .overlay
     contentView.postsBoundsChangedNotifications = true
     NotificationCenter.default.addObserver(
-      self, selector: #selector(render), name: NSView.boundsDidChangeNotification,
+      self, selector: #selector(viewportChanged), name: NSView.boundsDidChangeNotification,
       object: contentView)
   }
   required init?(coder: NSCoder) { fatalError() }
-  var step: CGFloat { vertical ? 69 : 226 }
+  @objc private func viewportChanged() {
+    model?.panel.dismissImageHover()
+    render()
+  }
   override func scrollWheel(with event: NSEvent) {
     if !vertical {
       let delta =
@@ -230,6 +417,8 @@ final class DeckScroll: NSScrollView {
     updating = true
     defer { updating = false }
     let n = m.items.count
+    let card = m.cardSize.size
+    let step: CGFloat = vertical ? 69 : card.width + 14
     let length = step * CGFloat(n) + (vertical ? 8 : 28)
     let size = NSSize(
       width: vertical ? contentSize.width : max(length, contentSize.width),
@@ -256,18 +445,28 @@ final class DeckScroll: NSScrollView {
     let first = max(0, Int((vertical ? region.minY : region.minX) / step) - 1)
     let end = min(n, Int((vertical ? region.maxY : region.maxX) / step) + 2)
     let range = min(first, end)..<end
+    let cardHeight = min(card.height, max(1, size.height - 20))
+    let cardY = max(10, (size.height - cardHeight) / 2)
+    let query = m.filter.query
+    let excerpts = m.searchDisplay.query == query ? m.searchDisplay.excerpts : [:]
     for index in Array(cells.keys) where !range.contains(index) {
       cells.removeValue(forKey: index)?.removeFromSuperview()
     }
     for index in range {
       let e = m.items[index]
+      let selectionIndex = m.selected.firstIndex(of: e.id)
       let frame =
         vertical
         ? NSRect(x: 10, y: CGFloat(index) * step + 4, width: max(1, size.width - 20), height: 63)
-        : NSRect(x: CGFloat(index) * step + 20, y: 10, width: 212, height: max(1, size.height - 20))
+        : NSRect(x: CGFloat(index) * step + 20, y: cardY, width: card.width, height: cardHeight)
       let cell = ClipCell(
-        m: m, e: e, index: index, row: vertical, selected: m.selected.contains(e.id),
-        located: m.anchor?.id == e.id, visible: e.kind != .link || frame.intersects(region))
+        m: m, e: e, index: index, row: vertical, selected: selectionIndex != nil,
+        located: m.anchor?.id == e.id,
+        visible: (e.kind != .link && (e.details != nil || !EntryDetails.supports(e.kind)))
+          || frame.intersects(region),
+        compact: !vertical && m.cardSize == .small,
+        selectionOrder: m.selected.count > 1 ? selectionIndex.map { $0 + 1 } : nil,
+        searchQuery: query, searchExcerpt: excerpts[e.id], shortcutEmphasized: index < 9 && m.panel.commandHeld)
       let host: NSHostingView<ClipCell>
       if let old = cells[index] {
         host = old
@@ -300,12 +499,14 @@ struct Deck: NSViewRepresentable {
 struct Home: View {
   @ObservedObject var m: Controller
   @Environment(\.accessibilityReduceTransparency) var solid
+  @Environment(\.colorScheme) var scheme
   var body: some View {
     VStack(spacing: 0) {
       if m.settings {
         Preferences(m: m)
       } else {
         toolbar
+        if m.filter.hasFacets { filterChips }
         if let e = m.anchor {
           HStack {
             Button("‹  返回搜索结果") { m.restore() }.fontWeight(.medium)
@@ -325,6 +526,7 @@ struct Home: View {
                 })
             ).toggleStyle(.checkbox)
           }.padding(.horizontal, 20).padding(.bottom, 8)
+            .frame(height: m.list ? nil : Panel.locationHeight)
         }
         if m.items.isEmpty {
           ContentUnavailableView(
@@ -337,17 +539,18 @@ struct Home: View {
             Deck(m: m).frame(minWidth: 290, maxWidth: 375)
             if let e = m.current {
               ClipCell(
-                m: m, e: e, index: -1, row: false, selected: false, located: m.anchor?.id == e.id
+                m: m, e: e, index: -1, row: false, selected: false, located: m.anchor?.id == e.id,
+                searchQuery: m.filter.query,
+                searchExcerpt: m.searchDisplay.query == m.filter.query ? m.searchDisplay.excerpts[e.id] : nil
               ).id(e.id).padding(.trailing, 18).padding(.vertical, 8)
             }
           }
         } else {
           Deck(m: m)
         }
-        Divider().padding(.top, 8)
-        footer
       }
-    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }.padding(.bottom, m.settings ? 0 : 8)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(
         solid
           ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial)
@@ -373,7 +576,7 @@ struct Home: View {
       HStack {
         Text(e.kind.rawValue).bold()
         Spacer()
-        Text(e.source + " · " + e.machine + " · " + e.time.formatted())
+        Text(e.displaySource + " · " + e.machine + " · " + e.time.formatted())
         Button("完成") { m.escape() }
       }.padding()
       if imagePreview {
@@ -400,7 +603,8 @@ struct Home: View {
   ) -> some View {
     HStack(spacing: 6) {
       if tag {
-        Circle().fill(tagColor(name)).frame(width: 9, height: 9)
+        Circle().fill(Color(nsColor: (m.tagColors[name] ?? .automatic(name)).color))
+          .frame(width: 9, height: 9)
       } else {
         Image(systemName: symbol)
       }
@@ -416,7 +620,9 @@ struct Home: View {
     .contentShape(Rectangle())
     .accessibilityHidden(true)
     .overlay {
-      TabSurface(model: m, title: name, active: active, isPrivate: isPrivate, action: action)
+      TabSurface(
+        model: m, title: name, active: active, isPrivate: isPrivate,
+        customTag: tag ? CustomTag(name: name, locked: m.filter.privateOnly) : nil, action: action)
     }
   }
   var toolbar: some View {
@@ -443,6 +649,9 @@ struct Home: View {
         }
       }
       SearchBox(m: m, text: m.filter.query).frame(width: 204, height: 30)
+      if m.selected.count > 1 {
+        Text("已选 \(m.selected.count) 项").monospacedDigit().foregroundStyle(Color.indigo).fixedSize()
+      }
       filters
       Button {
         m.layout()
@@ -454,9 +663,14 @@ struct Home: View {
       } label: {
         Image(systemName: "plus")
       }.help("新建文本")
+      activity
       Button {
-        m.settings = true
-        m.panel.present(m.list)
+        m.openSettings(sync: true)
+      } label: {
+        Image(systemName: m.cloud ? "icloud" : "icloud.slash")
+      }.help(m.syncStatus).accessibilityLabel("iCloud · \(m.syncStatus)")
+      Button {
+        m.openSettings()
       } label: {
         Image(systemName: "gearshape")
       }.help("设置")
@@ -498,49 +712,86 @@ struct Home: View {
       Button("私密分组…") { m.openPrivate() }
     } label: {
       Image(systemName: "line.3.horizontal.decrease.circle")
+        .foregroundStyle(m.filter.hasFacets ? Color.indigo : Color.primary)
     }.menuStyle(.borderlessButton).fixedSize().help("筛选和排序")
   }
-  var footer: some View {
-    HStack(spacing: 15) {
-      Button {
-        m.settings = true
-        m.panel.present(m.list)
-      } label: {
-        Label(m.cloud ? m.syncStatus : "仅本机", systemImage: m.cloud ? "icloud" : "icloud.slash")
-      }.buttonStyle(.plain)
-      Text(status).lineLimit(1).foregroundStyle(Color.indigo)
-      Spacer()
-      if let progress = m.fileProgress {
-        ProgressView(progress).frame(width: 110)
-        Button("取消") { progress.cancel() }
-      }
-      if !m.queue.isEmpty || !m.done.isEmpty { queueMenu }
-      if !m.pasteAuthorized {
-        Button("启用自动粘贴…") { m.enablePaste() }.foregroundStyle(.indigo).buttonStyle(.plain)
-          .help("允许轻贴使用辅助功能，将记录粘贴到原窗口的光标处")
-      } else {
-        Text(m.list ? "↑ ↓  切换" : "← →  切换")
-      }
-      Text("空格  预览")
-      Text("↵  粘贴")
-    }.foregroundStyle(.secondary).font(.system(size: 12)).padding(.horizontal, 22).frame(height: 45)
-  }
-  var status: String {
-    if !m.hint.isEmpty { return m.hint }
-    if m.clip.paused { return "记录已暂停" }
-    if m.selected.count > 1 { return "已选 \(m.selected.count) 项" }
+  var filterChips: some View {
     let f = m.filter
+    return ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 6) {
+        if let kind = f.kind { filterChip(kind.rawValue, facet: .kind) }
+        if !f.source.isEmpty { filterChip(f.source, facet: .source) }
+        if !f.device.isEmpty { filterChip(m.devices[f.device] ?? f.device, facet: .device) }
+        if let day = f.day { filterChip(day.formatted(date: .numeric, time: .omitted), facet: .day) }
+        if f.manual { filterChip("手动排序", facet: .manual) }
+      }.padding(.horizontal, 21).padding(.bottom, 5)
+    }.frame(height: Panel.facetHeight)
+  }
+  func filterChip(_ title: String, facet: Filter.Facet) -> some View {
+    Button {
+      m.filter.remove(facet)
+      m.reload()
+    } label: {
+      HStack(spacing: 6) {
+        Text(title).lineLimit(1)
+        Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
+      }.font(.system(size: 11)).padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Color.indigo.opacity(0.11), in: Capsule())
+    }.buttonStyle(.plain)
+      .foregroundStyle(scheme == .dark ? Color(red: 0.72, green: 0.70, blue: 1) : .indigo)
+      .help("清除 \(title)").accessibilityLabel("清除 \(title)")
+  }
+  @ViewBuilder var activity: some View {
+    if !m.pasteAuthorized {
+      Button {
+        m.enablePaste()
+      } label: {
+        Image(systemName: "keyboard.badge.ellipsis").foregroundStyle(Color.indigo)
+      }.help("启用自动粘贴…").accessibilityLabel("启用自动粘贴")
+    }
+    if let progress = m.fileProgress {
+      ProgressView(progress).controlSize(.small).frame(width: 32)
+        .accessibilityLabel("保存副本进度")
+    }
+    if !activitySummary.isEmpty {
+      Menu {
+        if !m.hint.isEmpty {
+          Text(m.hint)
+          Button("清除提示") { m.hint = "" }
+        }
+        if let progress = m.fileProgress {
+          Button("取消保存副本") { progress.cancel() }.disabled(progress.isCancelled)
+        }
+        if m.clip.paused {
+          Button("恢复记录") { m.pause(0) }
+        }
+        if !m.queue.isEmpty || !m.done.isEmpty { queueMenu }
+      } label: {
+        Image(systemName: activityIcon).foregroundStyle(m.hint.isEmpty ? Color.primary : Color.orange)
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help(activitySummary).accessibilityLabel(activitySummary)
+    }
+  }
+  var activitySummary: String {
     let labels = [
-      f.privateOnly ? "私密" : "", f.manual ? "手动排序" : "", f.kind?.rawValue ?? "", f.source,
-      m.devices[f.device] ?? "", f.day?.formatted(date: .numeric, time: .omitted) ?? "",
+      m.hint,
+      m.clip.paused ? "记录已暂停" : "",
+      m.queue.isEmpty && m.done.isEmpty ? "" : "队列 · \(m.queue.count)",
+      m.fileProgress == nil ? "" : "保存副本中",
     ]
-    return (labels.filter { !$0.isEmpty } + ["\(m.items.count)\(m.canLoad ? "+" : "") 条内容"]).joined(
-      separator: " · ")
+    return labels.filter { !$0.isEmpty }.joined(separator: " · ")
+  }
+  var activityIcon: String {
+    if !m.hint.isEmpty { return "info.circle.fill" }
+    if m.fileProgress != nil { return "arrow.down.circle" }
+    if m.clip.paused { return "pause.circle" }
+    return "list.number"
   }
   var queueMenu: some View {
     Menu("队列 · \(m.queue.count)") {
-      Button("粘贴下一条  ⌥⌘" + (m.prefs.string(forKey: "next") ?? "V")) { m.next() }
-      Button("反转") { m.queue.reverse() }
+      Button("粘贴下一条" + (m.queue.isEmpty ? "" : m.shortcutMenuSuffix(.next))) { m.next() }
+        .disabled(m.queue.isEmpty)
+      Button("反转") { m.queue.reverse() }.disabled(m.queue.count < 2)
       Button("撤销上一步") {
         if let e = m.done.popLast() {
           m.queue.insert(e, at: 0)
@@ -561,8 +812,4 @@ struct Home: View {
       }
     }.fixedSize()
   }
-}
-func tagColor(_ name: String) -> Color {
-  let palette: [Color] = [.purple, .teal, .orange, .pink, .blue, .green]
-  return palette[name.utf8.reduce(0) { $0 + Int($1) } % palette.count]
 }

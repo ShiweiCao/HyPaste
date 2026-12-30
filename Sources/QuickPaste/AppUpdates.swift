@@ -1,6 +1,7 @@
 #if HYPASTE_RELEASE
+  import AppKit
+  import Combine
   import Sparkle
-  import SwiftUI
 
   // Only release builds share the publisher's identity. Never replace a locally
   // signed source build with a different identity via the update feed.
@@ -30,21 +31,6 @@
     @objc func check() {
       guard controller.updater.canCheckForUpdates else { return }
       controller.checkForUpdates(nil)
-    }
-  }
-
-  struct UpdateSettings: View {
-    @ObservedObject var updates: AppUpdates
-    var body: some View {
-      HStack {
-        Text(
-          "轻贴 "
-            + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-              ?? ""))
-        Spacer()
-        Toggle("每天自动检查更新", isOn: $updates.automatic)
-        Button("检查更新…") { updates.check() }.disabled(!updates.available)
-      }
     }
   }
 #endif

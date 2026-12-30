@@ -8,6 +8,14 @@ func stats(_ name: String, _ values: [Double]) {
     String(format: "%.3f", v[min(v.count - 1, Int(Double(v.count) * 0.95))]))
 }
 func regression() throws {
+  try checkCopyWithoutHistory()
+  try checkSourceIconColor()
+  try checkRelativeTime()
+  try checkTextDetails()
+  try checkFileDetails()
+  try checkShortTokens()
+  try checkFilterFacets()
+  try checkSearchExcerpts()
   try checkLinkPolicy()
   try require(
     Recipient.nextStep(destination: 2, front: 1, own: 1, active: false, sameWindow: nil)
@@ -27,6 +35,10 @@ func regression() throws {
   print("PASS paste focus state decisions / stop on changed window or app")
   let root = try directory(fm.temporaryDirectory.appendingPathComponent(uuid()))
   defer { try? fm.removeItem(at: root) }
+  try checkChangelog(root)
+  try checkShortcuts(root)
+  try checkTagManagement(root)
+  try checkClipboardSources(root)
   let board = NSPasteboard.withUniqueName()
   defer { board.releaseGlobally() }
   let clip = Clipboard(board)
@@ -274,6 +286,337 @@ func regression() throws {
   }
   stats("10k search", durations)
   print("PASS 10k history / duplicate events / restart / rebuild / AA123 neighbors")
+}
+private final class DeferredClipboardText: NSObject, NSPasteboardItemDataProvider {
+  var requests = 0
+
+  func pasteboard(
+    _ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType
+  ) {
+    requests += 1
+    item.setString("deferred test text", forType: type)
+  }
+}
+
+private func checkClipboardSources(_ root: URL) throws {
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  let clip = Clipboard(board)
+  let remote = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
+  let notes = "com.apple.Notes"
+  func put(_ text: String, types: [NSPasteboard.PasteboardType] = []) throws {
+    board.clearContents()
+    let item = NSPasteboardItem()
+    item.setString(text, forType: .string)
+    for type in types { item.setString("1", forType: type) }
+    try require(board.writeObjects([item]), "source fixture written")
+  }
+
+  let provider = DeferredClipboardText()
+  let text = NSPasteboardItem()
+  text.setDataProvider(provider, forTypes: [.string])
+  let marker = NSPasteboardItem()
+  marker.setString("1", forType: remote)
+  board.clearContents()
+  try require(board.writeObjects([text, marker]), "remote marker on later item")
+  clip.recordsRemote = false
+  try require(clip.sample(source: notes) == nil && provider.requests == 0, "disabled remote skips payload")
+  clip.recordsRemote = true
+  try require(clip.sample(source: notes) == nil, "re-enabling does not record a skipped clipboard change")
+
+  let first = NSPasteboardItem()
+  first.setString("remote text", forType: .string)
+  let last = NSPasteboardItem()
+  last.setString("1", forType: remote)
+  board.clearContents()
+  try require(board.writeObjects([first, last]), "remote multi-item fixture written")
+  guard let remoteSample = clip.sample(source: notes) else { throw Failure("missing remote sample") }
+  let remoteInfo = remoteSample.entry(source: "备忘录", bundle: notes)
+  try require(
+    remoteSample.isRemote && remoteSample.value.text == "remote text"
+      && remoteInfo.source == EntrySource.remote && remoteInfo.bundle.isEmpty
+      && remoteInfo.isRemoteClipboard && remoteInfo.sourceBundle == nil
+      && remoteSample.entry(source: "loginwindow", bundle: EntrySource.loginWindowBundle).isRemoteClipboard,
+    "system marker overrides local application attribution")
+
+  clip.recordsRemote = false
+  try put("local text", types: [.init(remote.rawValue + ".test")])
+  guard let localSample = clip.sample(source: notes) else { throw Failure("missing local sample") }
+  let localInfo = localSample.entry(source: "备忘录", bundle: notes)
+  try require(
+    !localSample.isRemote && localInfo.displaySource == "备忘录" && localInfo.sourceBundle == notes,
+    "near-match marker leaves local copies unaffected")
+  for identifier in [EntrySource.loginWindow, EntrySource.loginWindowBundle] {
+    try put("unattributed text")
+    let unattributed = clip.sample(source: identifier)?.entry(source: "登录窗口", bundle: identifier)
+    try require(
+      unattributed?.source == EntrySource.unknown && unattributed?.bundle == ""
+        && unattributed?.isRemoteClipboard == false,
+      "unmarked loginwindow is an unknown source")
+  }
+
+  clip.recordsRemote = true
+  clip.excluded = [notes]
+  try put("excluded remote", types: [remote])
+  try require(clip.sample(source: notes) == nil, "remote does not bypass exclusions")
+  clip.excluded = []
+  clip.paused = true
+  try put("paused remote", types: [remote])
+  try require(clip.sample(source: notes) == nil, "remote does not bypass pause")
+  clip.paused = false
+  try put("concealed remote", types: [remote, .init("org.nspasteboard.ConcealedType")])
+  try require(clip.sample(source: notes) == nil, "remote does not bypass concealed types")
+  clip.skipCodes = true
+  try put("123456", types: [remote])
+  try require(clip.sample(source: notes) == nil, "remote does not bypass one-time code filtering")
+  let own = NSPasteboardItem()
+  own.setString("our paste", forType: .string)
+  own.setString("1", forType: remote)
+  try clip.write([own])
+  try require(clip.sample(source: notes) == nil, "remote does not bypass own-write detection")
+
+  let store = try Store(root.appendingPathComponent("clipboard-sources"))
+  let saved = try store.save(remoteSample.payload(), info: remoteInfo)
+  try require(
+    saved.isRemoteClipboard && saved.device == store.device && saved.machine == store.machine
+      && !saved.shared, "remote clipboard uses normal local device and sync metadata")
+  let legacy = try [EntrySource.loginWindow, EntrySource.loginWindowBundle].map { identifier in
+    try store.save(Payload(text: "legacy \(identifier)"), info: Entry(source: identifier, bundle: identifier))
+  }
+  let unknown = try store.save(Payload(text: "unknown"), info: Entry(source: EntrySource.unknown))
+  try store.save(localSample.payload(), info: localInfo)
+  try require(
+    legacy.allSatisfy { $0.displaySource == EntrySource.unknown && $0.sourceBundle == nil && !$0.isRemoteClipboard },
+    "legacy loginwindow has no application icon or exclusion")
+  try require(
+    Set(try store.find(Filter(source: EntrySource.unknown)).map(\.id)) == Set(legacy.map(\.id) + [unknown.id])
+      && store.find(Filter(source: EntrySource.remote)) == [saved]
+      && Set(store.catalog(locked: false).1) == [EntrySource.unknown, EntrySource.remote, "备忘录"],
+    "source filters match display labels and retain separate remote source")
+  try require(try legacy.allSatisfy { try store.get($0.id) == $0 }, "legacy source values are preserved")
+  store.enabled = true
+  let shared = try store.save(remoteSample.payload(), info: remoteInfo)
+  try require(
+    shared.isRemoteClipboard && shared.device == store.device && shared.shared
+      && (try store.count("SELECT count(*) FROM pending")) == 1,
+    "remote origin leaves enabled history sync unchanged")
+  print("PASS Universal Clipboard marker / privacy guards / attribution and source filters")
+}
+
+func checkSourceIconColor() throws {
+  let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { area in
+    NSColor.white.setFill()
+    area.fill()
+    NSColor(srgbRed: 0.12, green: 0.59, blue: 0.86, alpha: 1).setFill()
+    NSRect(x: 3, y: 3, width: 6, height: 6).fill()
+    return true
+  }
+  guard let color = AppSourceStyle.dominantColor(image) else { throw Failure("source icon color") }
+  try require(color.blueComponent > color.greenComponent && color.greenComponent > color.redComponent,
+    "source tint prefers the icon accent over neutral background")
+  try require(AppSourceStyle.forBundle("") == nil, "no source tint for missing bundle")
+  print("PASS source accent sampling and fallback")
+}
+
+private func checkTagManagement(_ root: URL) throws {
+  let location = root.appendingPathComponent("tag-management")
+  let store = try Store(location)
+  let receiver = try Store(root.appendingPathComponent("tag-receiver"))
+  let old = CustomTag(name: "original-tag", locked: false)
+  let secret = CustomTag(name: old.name, locked: true)
+  let renamed = CustomTag(name: "renamed-tag", locked: false)
+  let text = String(repeating: "long clipboard entry ", count: 80) + "long-excerpt-marker"
+  let ordinary = try store.save(Payload(text: text), info: Entry(tags: ["before", old.name, "after"]))
+  let privateEntry = try store.save(
+    Payload(text: "private text"), info: Entry(tags: [old.name, renamed.name], locked: true))
+  let localImage = try store.save(
+    Payload(image: Data(repeating: 2, count: 300 * 1024)), info: Entry(tags: [old.name]))
+  _ = try store.save(Payload(text: "collision"), info: Entry(tags: ["Already-used"]))
+  // A metadata-only operation must succeed even when a local object is unavailable.
+  try fm.removeItem(at: store.object(localImage.hash))
+  store.enabled = true
+  let shared = try store.save(Payload(text: "shared text"), info: Entry(tags: [old.name, "another"]))
+  let originalChange = try store.rows("SELECT value FROM pending WHERE id=?", [shared.id]) {
+    try unpack($0.data()) as Change
+  }[0]
+  try receiver.apply(originalChange)
+
+  try store.setTagColor(.orange, for: old)
+  try store.setTagColor(.blue, for: secret)
+  let reopened = try Store(location)
+  try require(
+    reopened.catalog(locked: false).3[old.name] == .orange
+      && reopened.catalog(locked: true).3[secret.name] == .blue,
+    "local tag colors persist and are scoped")
+  try store.setTagColor(nil, for: old)
+  try require(
+    store.catalog(locked: false).3[old.name] == nil
+      && store.catalog(locked: true).3[secret.name] == .blue,
+    "restore automatic color without touching the other scope")
+  try store.setTagColor(.orange, for: old)
+  for invalid in [" ", "one\ntwo", "one\rtwo", "one,two", "one，two", "already-USED"] {
+    let result = try? store.changeTag(old, to: invalid)
+    try require(result == nil, "reject ambiguous or invalid tag names")
+  }
+  let revoked = PrivateTagAccess()
+  revoked.revoke()
+  let denied = TagPermit(access: revoked)
+  let deniedChange = try? store.changeTag(secret, to: renamed.name, permit: denied)
+  let deniedColor: Void? = try? store.setTagColor(.green, for: secret, permit: denied)
+  try require(deniedChange == nil && deniedColor == nil, "revoked private tag mutation is denied")
+
+  let rename = try store.changeTag(old, to: " \(renamed.name) ")
+  try require(
+    rename.entries.count == 3 && rename.entries[ordinary.id]?.tags == ["before", renamed.name, "after"]
+      && rename.entries[localImage.id]?.hash == localImage.hash
+      && rename.entries[ordinary.id]?.version ?? 0 > ordinary.version,
+    "rename all in scope and retain order, objects and versions")
+  try require(
+    store.find(Filter(query: old.name)).isEmpty
+      && store.find(Filter(query: renamed.name)).count == 3
+      && store.find(Filter(tag: renamed.name)).count == 3
+      && store.find(Filter(tag: old.name, privateOnly: true)) == [privateEntry],
+    "rename updates search and filters within one scope")
+  let longMatches = try store.find(Filter(query: "long-excerpt-marker"))
+  let excerpts = try store.searchExcerpts(in: longMatches, for: "long-excerpt-marker")
+  try require(
+    longMatches.first?.id == ordinary.id && excerpts[ordinary.id]?.contains("long-excerpt-marker") == true,
+    "rename preserves full-text index and long-text excerpts")
+  try require(
+    store.catalog(locked: false).3[renamed.name] == .orange
+      && store.catalog(locked: true).3[old.name] == .blue,
+    "rename moves the color within its scope")
+  let pendingRename = try store.rows("SELECT value FROM pending WHERE id=?", [shared.id]) {
+    try unpack($0.data()) as Change
+  }[0]
+  try receiver.apply(pendingRename)
+  try require(
+    receiver.get(shared.id)?.tags == [renamed.name, "another"]
+      && receiver.catalog(locked: false).3.isEmpty,
+    "shared tag rename propagates without its local color")
+
+  _ = try store.changeTag(renamed, to: nil)
+  try require(
+    store.get(ordinary.id)?.tags == ["before", "after"] && store.get(localImage.id)?.tags == []
+      && store.get(privateEntry.id) == privateEntry
+      && store.find(Filter(query: renamed.name)).isEmpty
+      && store.catalog(locked: false).3[renamed.name] == nil,
+    "delete the association and color without removing records or touching private data")
+  let pendingDelete = try store.rows("SELECT value FROM pending WHERE id=?", [shared.id]) {
+    try unpack($0.data()) as Change
+  }[0]
+  try receiver.apply(pendingDelete)
+  try require(receiver.get(shared.id)?.tags == ["another"], "shared tag deletion propagates")
+  print("PASS scoped tag colors / metadata-only rename and delete / search / authorization / sync")
+}
+func checkRelativeTime() throws {
+  var calendar = Calendar(identifier: .gregorian)
+  calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+  func date(_ day: Int, _ hour: Int, _ minute: Int) -> Date {
+    calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: hour, minute: minute))!
+  }
+  let now = date(9, 1, 0)
+  for (time, expected) in [
+    (date(9, 1, 0), "刚刚"), (date(9, 0, 57), "3 分钟前"), (date(9, 0, 0), "1 小时前"),
+    (date(8, 23, 58), "昨天 23:58"), (date(7, 23, 58), "前天 23:58"),
+    (date(6, 17, 5), date(6, 17, 5).formatted(date: .numeric, time: .omitted)),
+  ] {
+    try require(Entry(time: time).relativeTime(now: now, calendar: calendar) == expected, expected)
+  }
+  print("PASS relative time across local midnight and daylight saving")
+}
+func checkTextDetails() throws {
+  let root = try directory(fm.temporaryDirectory.appendingPathComponent(uuid()))
+  defer { try? fm.removeItem(at: root) }
+  let db = try Store(root)
+  let text = String(repeating: "一👨‍👩‍👧‍👦\n", count: 300)
+  let plain = try db.save(Payload(text: text))
+  let rich = try db.save(Payload(text: text, html: Data("<p>一</p>".utf8)))
+  try require(plain.preview.count == 640 && plain.details?.characters == 900, "full text count")
+  try require(rich.kind == .rich && rich.details?.characters == 900, "full rich text count")
+  try require(try db.get(plain.id)?.details == plain.details, "saved text count")
+  var legacy = plain
+  legacy.details = nil
+  let decoded: Entry = try unpack(pack(legacy))
+  try require(decoded.details == nil && decoded.preview == plain.preview, "legacy entry encoding")
+  let code = try db.save(Payload(text: String(repeating: "let value = 1\r\n", count: 75) + "x"))
+  try require(code.kind == .code && code.details?.label == "76 行 · 1051 字", "full code counts")
+  try require(
+    EntryDetails.text("// 示例\n\n", kind: .code)?.label == "2 行 · 7 字", "blank and final lines")
+  print("PASS full text / rich text / code line and character counts / legacy entry")
+}
+func checkFileDetails() throws {
+  let root = try directory(fm.temporaryDirectory.appendingPathComponent(uuid()))
+  defer { try? fm.removeItem(at: root) }
+  let db = try Store(root)
+  let pdf = root.appendingPathComponent("notes.pdf")
+  try Data(repeating: 0, count: 4096).write(to: pdf)
+  let reference = FileRef(pdf)
+  try Data().write(to: pdf)
+  let emptyFile = root.appendingPathComponent("empty.pdf")
+  try Data().write(to: emptyFile)
+  let empty = FileRef(emptyFile)
+  let folder = FileRef(try directory(root.appendingPathComponent("Folder")))
+  let files = try db.save(Payload(files: [reference])).details?.files
+  try require(files?.label == "PDF · 1 个文件" && files?.bytes == 4096, "captured file size")
+  let mixed = FileDetails(Payload(files: [reference, folder]))
+  try require(mixed.label == "1 个文件 · 1 个文件夹" && mixed.bytes == 4096, "mixed file sizes")
+  try require(FileDetails(Payload(files: [folder])).bytes == nil, "directory size unknown")
+  try require(FileDetails(Payload(files: [empty])).bytes == 0, "known empty file")
+  let copy = Attachment(name: "image.png", data: Data(repeating: 0, count: 23))
+  let saved = try db.save(Payload(copies: [copy])).details?.files
+  try require(saved?.label == "PNG · 1 个文件" && saved?.bytes == 23, "embedded copy size")
+  print("PASS file types / counts / captured sizes / directories / independent copies")
+}
+func checkShortTokens() throws {
+  for token in ["18A", "TKT-09-81", "123456", "AA123"] {
+    try require(Entry(preview: token, title: "预订号", tags: ["旅行"]).isShortToken, token)
+  }
+  for text in ["你好", "无效123号", "HELLO", "Hello2", "第 123 项", "AA123\n", "A--1", "-9", "A123456789012345678"] {
+    try require(!Entry(preview: text).isShortToken, text)
+  }
+  try require(!Entry(kind: .color, preview: "A15677").isShortToken, "color stays a swatch")
+  try require(!Entry(kind: .code, preview: "AA123").isShortToken, "code keeps its layout")
+  print("PASS short token styling / titles and tags / text, code and colors excluded")
+}
+func checkFilterFacets() throws {
+  let scope = Filter(query: "关键词", tag: "标签", favorites: true, privateOnly: true)
+  var active = scope
+  active.kind = .text
+  active.source = "备忘录"
+  active.device = "测试 Mac"
+  active.day = Date()
+  active.manual = true
+  var expected = active
+  expected.source = ""
+  active.remove(.source)
+  try require(active == expected && active.hasFacets, "source chip clears only its own filter")
+  for facet in [Filter.Facet.kind, .device, .day, .manual] { active.remove(facet) }
+  try require(active == scope && !active.hasFacets, "chip clearing keeps query, tag, favorites and privacy")
+  print("PASS individual filter chip clearing and preserved scope")
+}
+func checkSearchExcerpts() throws {
+  let root = try directory(fm.temporaryDirectory.appendingPathComponent(uuid()))
+  defer { try? fm.removeItem(at: root) }
+  let db = try Store(root)
+  let query = "needle"
+  let text = String(repeating: "前文\n", count: 236) + " 开始 NeEdLe 结束"
+  let payload = Payload(text: text)
+  let long = try db.save(payload, info: Entry(title: "保留标题"))
+  let duplicate = try db.save(payload)
+  let crossing = try db.save(Payload(text: String(repeating: "a", count: 637) + "Needle"))
+  let inPreview = try db.save(Payload(text: String(repeating: "a", count: 300) + "NEEDLE"))
+  let early = try db.save(Payload(text: "needle 一开始就命中"))
+  let titleOnly = try db.save(Payload(text: String(repeating: "b", count: 700)), info: Entry(title: "Needle"))
+  let rows = try db.find(Filter(query: query))
+  let snippets = try db.searchExcerpts(in: rows, for: query)
+  try require(snippets[long.id] == "… 开始 NeEdLe 结束", "original spelling and single-line leading context")
+  try require(snippets[long.id] == snippets[duplicate.id], "one excerpt for repeated payload")
+  try require(snippets[crossing.id]?.hasSuffix("Needle") == true, "match across preview boundary")
+  try require(snippets[inPreview.id]?.hasSuffix("NEEDLE") == true, "late match in saved preview")
+  try require(snippets[early.id] == nil && snippets[titleOnly.id] == nil, "early and metadata-only matches")
+  try require(try db.get(long.id) == long && db.payload(long).text == text, "original record remains intact")
+  print("PASS search excerpts / original casing and content / matches before and after preview boundary")
 }
 
 // Synthetic transport for the preview pipeline; all requests stay in-process.

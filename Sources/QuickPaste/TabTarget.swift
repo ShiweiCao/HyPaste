@@ -13,9 +13,14 @@ final class TabButton: NSButton {
   }
   weak var model: Controller?
   var isPrivateTab = false
+  var customTag: CustomTag?
   private var tracking: NSTrackingArea?
   override var mouseDownCanMoveWindow: Bool { false }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func menu(for event: NSEvent) -> NSMenu? {
+    guard let customTag else { return super.menu(for: event) }
+    return model?.tagMenu(for: customTag)
+  }
 
   init() {
     super.init(frame: .zero)
@@ -64,6 +69,7 @@ struct TabSurface: View {
   let title: String
   let active: Bool
   let isPrivate: Bool
+  let customTag: CustomTag?
   let action: () -> Void
   final class Hover: ObservableObject { @Published var active = false }
   @StateObject private var hover = Hover()
@@ -77,7 +83,7 @@ struct TabSurface: View {
       .opacity(hover.active ? 1 : 0)
       .animation(reducedMotion ? nil : .easeOut(duration: 0.10), value: hover.active)
       .overlay {
-        TabTarget(model: model, title: title, isPrivate: isPrivate, action: action) {
+        TabTarget(model: model, title: title, isPrivate: isPrivate, customTag: customTag, action: action) {
           hover.active = $0
         }
       }
@@ -88,6 +94,7 @@ struct TabTarget: NSViewRepresentable {
   let model: Controller
   let title: String
   let isPrivate: Bool
+  let customTag: CustomTag?
   let action: () -> Void
   let hover: (Bool) -> Void
   func makeNSView(context: Context) -> TabButton {
@@ -100,6 +107,7 @@ struct TabTarget: NSViewRepresentable {
   func updateNSView(_ button: TabButton, context: Context) {
     button.click = action
     button.hover = hover
+    button.customTag = customTag
     button.setAccessibilityLabel(title)
     if isPrivate { button.setAccessibilityHelp(model.privateTabHelp) }
   }

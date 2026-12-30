@@ -35,8 +35,8 @@ func screens(_ m: Controller) throws {
     Payload(text: "仅供测试的私密内容"), info: Entry(tags: ["仅自己"], locked: true))
   let dest = try directory(
     URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("Reports"))
-  func shot(_ name: String) {
-    guard let view = m.panel.contentView,
+  func shot(_ name: String, window: NSWindow? = nil) {
+    guard let view = (window ?? m.panel).contentView,
       let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
     else { exit(2) }
     view.cacheDisplay(in: view.bounds, to: rep)
@@ -49,6 +49,237 @@ func screens(_ m: Controller) throws {
   func tabButtons(_ view: NSView) -> [TabButton] {
     if let tab = view as? TabButton { return [tab] }
     return view.subviews.flatMap(tabButtons)
+  }
+  func settingsScroll(_ view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView, scroll.bounds.height > 300 { return scroll }
+    return view.subviews.lazy.compactMap(settingsScroll).first
+  }
+  @MainActor func checkChangelogSettings() async throws {
+    func changelogButton(in view: NSView) -> NSButton? {
+      if let button = view as? NSButton, button.accessibilityIdentifier() == "settings.changelog" {
+        return button
+      }
+      return view.subviews.lazy.compactMap(changelogButton).first
+    }
+    guard let view = m.panel.contentView, let scroll = settingsScroll(view),
+      let document = scroll.documentView, let button = changelogButton(in: view)
+    else { throw Failure("changelog settings controls") }
+    let clip = scroll.contentView
+    let initialOrigin = clip.bounds.origin
+    func scrollTo(_ origin: NSPoint) {
+      clip.scroll(to: origin)
+      scroll.reflectScrolledClipView(clip)
+    }
+    defer { scrollTo(initialOrigin) }
+    try require(!Changelog.current.entries.isEmpty, "changelog available in screen tests")
+    let collapsedHeight = document.bounds.height
+    try require(!button.isAccessibilityExpanded(), "changelog is collapsed by default")
+    button.performClick(nil)
+    try await Task.sleep(nanoseconds: 150_000_000)
+    let row = clip.convert(button.bounds, from: button)
+    let y = clip.isFlipped ? row.minY - 42 : row.maxY + 42 - clip.bounds.height
+    scrollTo(NSPoint(x: initialOrigin.x, y: y))
+    try await Task.sleep(nanoseconds: 120_000_000)
+    try require(
+      button.isAccessibilityExpanded()
+        && document.bounds.height > collapsedHeight + CGFloat(Changelog.current.entries.count) * 15,
+      "current changelog entries render inline")
+    shot("settings-changelog")
+    button.performClick(nil)
+    try await Task.sleep(nanoseconds: 150_000_000)
+    try require(
+      !button.isAccessibilityExpanded() && abs(document.bounds.height - collapsedHeight) < 1,
+      "changelog entries are removed after collapsing")
+    print("PASS current changelog expands and collapses within settings")
+  }
+  @MainActor func checkPreviewModeHelp() async throws {
+    func helpTarget(in view: NSView) -> PreviewModeHelpTarget? {
+      if let target = view as? PreviewModeHelpTarget { return target }
+      return view.subviews.lazy.compactMap(helpTarget).first
+    }
+    guard let view = m.panel.contentView, let scroll = settingsScroll(view),
+      let document = scroll.documentView
+    else { throw Failure("preview settings scroll view") }
+    let clip = scroll.contentView
+    let initialOrigin = clip.bounds.origin
+    let allLinks = m.prefs.object(forKey: "previewAllLinks")
+    let keywords = m.prefs.object(forKey: "previewKeywords")
+    defer {
+      m.prefs.set(allLinks, forKey: "previewAllLinks")
+      m.prefs.set(keywords, forKey: "previewKeywords")
+      m.links.resetPolicy()
+      m.objectWillChange.send()
+      scrollTo(initialOrigin.y)
+    }
+    func scrollTo(_ y: CGFloat) {
+      clip.scroll(to: NSPoint(x: initialOrigin.x, y: y))
+      scroll.reflectScrolledClipView(clip)
+    }
+    func settled() async throws {
+      try await Task.sleep(nanoseconds: 120_000_000)
+    }
+    func snapshot(in region: NSRect) throws -> Data {
+      guard let image = view.bitmapImageRepForCachingDisplay(in: region) else {
+        throw Failure("preview help bitmap")
+      }
+      view.cacheDisplay(in: region, to: image)
+      guard let png = image.representation(using: .png, properties: [:]) else {
+        throw Failure("preview help screenshot data")
+      }
+      return png
+    }
+    func event(_ type: NSEvent.EventType, for target: PreviewModeHelpTarget) throws -> NSEvent {
+      let point = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
+      guard let event = NSEvent.enterExitEvent(
+        with: type, location: point, modifierFlags: [], timestamp: 0,
+        windowNumber: m.panel.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0,
+        userData: nil)
+      else { throw Failure("preview help hover event") }
+      return event
+    }
+    let warning = "将向网站发送完整路径和查询参数，可能包含密码、令牌或一次性验证码。"
+    let cases = [
+      (PreviewPolicy(), "只检查问号后的参数名，完整匹配且不区分大小写。命中任意一项时只预览站点首页。"),
+      (PreviewPolicy(parseAll: true), warning),
+      (PreviewPolicy(keywords: []), "敏感参数列表为空，所有链接都将解析。" + warning),
+    ]
+    let down: CGFloat = document.isFlipped ? 1 : -1
+    scrollTo(initialOrigin.y + down * clip.bounds.height / 2)
+    for (index, (policy, help)) in cases.enumerated() {
+      m.previewPolicy = policy
+      try await settled()
+      guard let target = helpTarget(in: view) else { throw Failure("preview help target") }
+      let y = target.convert(target.bounds, to: clip).midY
+      scrollTo(y - clip.bounds.height / 2)
+      try await settled()
+      try require(
+        target.window === m.panel && target.bounds.width > 20
+          && target.visibleRect == target.bounds && target.trackingAreas.contains {
+            $0.options.isSuperset(of: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect])
+          }, """
+          preview help tracking in the inactive panel, target \(target.bounds), visible \(target.visibleRect),
+          attached \(target.window === m.panel), options \(target.trackingAreas.map { $0.options.rawValue }),
+          scroll \(clip.bounds), target y \(y)
+          """)
+      for x in [target.bounds.minX + 2, target.bounds.midX, target.bounds.maxX - 2] {
+        let point = target.convert(NSPoint(x: x, y: target.bounds.midY), to: view.superview)
+        try require(view.hitTest(point) === target, "preview help icon and surrounding hit area")
+      }
+      let pickerPoint = target.convert(
+        NSPoint(x: target.bounds.minX - 12, y: target.bounds.midY), to: view.superview)
+      try require(view.hitTest(pickerPoint) !== target, "preview help leaves the picker hit area free")
+      try require(
+        PreviewSettings(m: m, showsModeHelp: .constant(false)).modeHelp == help,
+        "preview help matches the current mode")
+      let icon = target.convert(target.bounds, to: view)
+      let region = NSRect(x: icon.maxX - 320, y: icon.midY - 90, width: 325, height: 180)
+        .intersection(view.bounds)
+      let hidden = try snapshot(in: region)
+      let enter = try event(.mouseEntered, for: target)
+      let exit = try event(.mouseExited, for: target)
+      target.mouseEntered(with: enter)
+      try await settled()
+      let shown = try snapshot(in: region)
+      try require(target.hovered && shown != hidden, "preview help bubble renders on hover")
+      if index == 0 { shot("settings-preview-help") }
+      target.mouseExited(with: exit)
+      try await settled()
+      let dismissed = try snapshot(in: region)
+      try require(!target.hovered && dismissed == hidden, "preview help bubble clears on exit")
+
+      target.mouseEntered(with: enter)
+      try await settled()
+      let origin = clip.bounds.origin.y
+      let bottom = document.bounds.maxY - clip.bounds.height
+      let farEdge = abs(y - document.bounds.minY) > abs(y - document.bounds.maxY)
+        ? document.bounds.minY : bottom
+      scrollTo(farEdge)
+      try await settled()
+      try require(
+        !target.hovered && (target.window == nil || target.visibleRect.isEmpty),
+        "scrolling away clears preview help")
+      scrollTo(origin)
+      try await settled()
+      let returned = try snapshot(in: region)
+      try require(returned == hidden, "preview help stays hidden after scrolling back")
+    }
+    print("PASS preview help tracking / filter and warning text / hover / scroll cleanup")
+  }
+  func shortcutControl(_ action: ShortcutAction, in view: NSView) -> ShortcutRecorderControl? {
+    if let control = view as? ShortcutRecorderControl, control.action == action { return control }
+    return view.subviews.lazy.compactMap { shortcutControl(action, in: $0) }.first
+  }
+  @MainActor func checkShortcutSettings() async throws {
+    let open = ShortcutAction.open
+    let next = ShortcutAction.next
+    guard let view = m.panel.contentView,
+      let openControl = shortcutControl(open, in: view),
+      let nextControl = shortcutControl(next, in: view),
+      let openButton = openControl.subviews.first as? NSButton,
+      let clearButton = openControl.subviews.last as? NSButton,
+      let nextButton = nextControl.subviews.first as? NSButton
+    else { throw Failure("missing shortcut controls") }
+    try require(
+      openControl.bounds.size == CGSize(width: 120, height: 26)
+        && !clearButton.isHidden && openButton.title == m.shortcut(open)?.display,
+      "shortcut control bounds and initial value")
+    let original = m.shortcut(open)
+    defer {
+      open.save(original, in: m.prefs)
+      m.cancelShortcutRecording()
+      m.applySettings()
+    }
+    func send(_ code: Int, _ modifiers: NSEvent.ModifierFlags, type: NSEvent.EventType = .keyDown)
+      throws
+    {
+      m.panel.sendEvent(try shortcutKeyEvent(code, modifiers, window: m.panel, type: type))
+    }
+    openButton.performClick(nil)
+    try require(m.shortcutRecording?.action == open, "click begins shortcut recording")
+    try send(55, [.command], type: .flagsChanged)
+    try await Task.sleep(nanoseconds: 130_000_000)
+    try require(
+      openButton.title == "⌘ …" && m.shortcut(open) == original, "visible modifier feedback")
+    shot("settings-shortcut-recording")
+    try send(53, [])
+    try require(
+      m.shortcutRecording == nil && m.shortcut(open) == original && m.settings,
+      "Escape cancels without closing settings")
+    openButton.performClick(nil)
+    nextButton.performClick(nil)
+    try require(
+      m.shortcutRecording?.action == next && m.shortcut(open) == original, "switch recorder")
+    m.panel.makeFirstResponder(nil)
+    try require(m.shortcutRecording == nil, "focus loss cancels recording")
+    openButton.performClick(nil)
+    guard let outside = NSEvent.mouseEvent(
+      with: .rightMouseDown, location: NSPoint(x: 2, y: 2), modifierFlags: [], timestamp: 0,
+      windowNumber: m.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+    else { throw Failure("missing outside click event") }
+    m.panel.sendEvent(outside)
+    try require(m.shortcutRecording == nil && m.shortcut(open) == original, "outside click cancels recording")
+    openButton.performClick(nil)
+    m.panel.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    try require(m.shortcutRecording == nil && m.shortcut(open) == original, "window blur cancels recording")
+    openButton.performClick(nil)
+    try send(123, .command)
+    try await Task.sleep(nanoseconds: 130_000_000)
+    try require(
+      openButton.title == "⌘←"
+        && delegate.statusMenu.items.contains(where: { $0.title == "打开轻贴     ⌘←" }),
+      "recorded arrow key updates control and menu")
+    clearButton.performClick(nil)
+    try await Task.sleep(nanoseconds: 130_000_000)
+    try require(
+      openButton.title == "未设置" && clearButton.isHidden && m.shortcut(open) == nil
+        && delegate.statusMenu.item(withTitle: "打开轻贴") != nil,
+      "clear preserves open menu action")
+    shot("settings-shortcut-cleared")
+    print("PASS shortcut settings click / modifiers / Escape / focus loss / update and clear")
+  }
+  func sourceButton(in view: NSView) -> SourceFilterButton? {
+    if let button = view as? SourceFilterButton { return button }
+    return view.subviews.lazy.compactMap(sourceButton).first
   }
   func checkTabTargets() throws {
     guard let view = m.panel.contentView else {
@@ -138,6 +369,9 @@ func screens(_ m: Controller) throws {
           try await checkSensitivePreview()
           try await checkImageGrid()
           try await checkVideoPreview()
+          try await checkSearchAndFilters()
+          try await checkClipboardSourceUI()
+          try await readmeSearchScreenshot()
           app.terminate(nil)
         } catch {
           print("FAIL interaction", error.localizedDescription)
@@ -174,7 +408,24 @@ func screens(_ m: Controller) throws {
         clickCount: count, pressure: 1)!
       m.panel.selectOnPress(event)
     }
+    func command(_ held: Bool) {
+      let event = NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: held ? .command : [], timestamp: 0,
+        windowNumber: m.panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: 55)!
+      m.panel.sendEvent(event)
+    }
     let original = m.selected
+    command(true)
+    try require(host.rootView.shortcutEmphasized && m.selected == original, "Command emphasizes shortcuts")
+    command(false)
+    try require(!host.rootView.shortcutEmphasized, "releasing Command dims shortcuts")
+    command(true)
+    m.panel.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    try require(!host.rootView.shortcutEmphasized, "resigning key dims shortcuts")
+    command(true)
+    m.panel.present(m.list)
+    try require(!m.panel.commandHeld, "presenting again resets Command hints")
     click(.control)
     try require(m.selected == original, "control click")
     let start = CFAbsoluteTimeGetCurrent()
@@ -184,12 +435,17 @@ func screens(_ m: Controller) throws {
     m.select(m.items[0])
     click(.command)
     try require(m.selected.count == 2, "command click")
+    try require(
+      deck.cells[0]?.rootView.selectionOrder == 1 && host.rootView.selectionOrder == 2
+        && m.chosen.map(\.id) == [m.items[0].id, m.items[1].id], "multi-selection order badges")
     click(.command, count: 2)
     try require(m.selected.count == 2, "second mouse-down ignored")
     m.select(m.items[0])
     click(.shift)
     try require(m.selected.count == 2, "shift click")
     m.select(m.items[0])
+    deck.render()
+    try require(deck.cells[0]?.rootView.selectionOrder == nil, "single selection hides numbering")
     print("PASS", deck.vertical ? "list" : "card", "mouse-down selection ms", elapsed)
   }
   @MainActor func checkDelete() async throws {
@@ -417,9 +673,11 @@ func screens(_ m: Controller) throws {
     }
     let labels = entries.map { m.cache.object(forKey: $0.hash as NSString)?.dimensions }
     try require(
-      labels == ["800 × 800", "360 × 720", "800 × 800", "1100 × 496"], "original dimensions")
+      labels == ["800 × 800", "360 × 720", "800 × 800", "1100 × 496"],
+      "original dimensions: \(labels)")
     try await Task.sleep(nanoseconds: 220_000_000)
     shot("image-cards")
+    try await checkImageHover(entries[2])
     m.select(entries[2])
     m.panel.appearance = NSAppearance(named: .darkAqua)
     m.layout()
@@ -441,6 +699,217 @@ func screens(_ m: Controller) throws {
     m.close()
     print("PASS image previews / original pixel sizes / alpha / file / unchanged payload")
   }
+
+  @MainActor func checkImageHover(_ entry: Entry) async throws {
+    guard let asset = m.cache.object(forKey: entry.hash as NSString) else {
+      throw Failure("missing hover thumbnail")
+    }
+    let owner = ObjectIdentifier(m)
+    let selected = m.selected
+    func enter() { m.panel.beginImageHover(entry, owner: owner) { asset.image } }
+
+    enter()
+    try await Task.sleep(nanoseconds: 200_000_000)
+    try require(m.panel.imageHoverWindow?.isVisible != true, "hover delay")
+    m.panel.dismissImageHover(owner: owner)
+    try await Task.sleep(nanoseconds: 350_000_000)
+    try require(m.panel.imageHoverWindow?.isVisible != true, "leaving before the delay cancels")
+
+    enter()
+    try await Task.sleep(nanoseconds: 575_000_000)
+    guard let window = m.panel.imageHoverWindow, let view = window.contentView as? NSImageView
+    else { throw Failure("hover window missing") }
+    try require(
+      window.isVisible && view.image === asset.image && window.frame.width > 212
+        && !window.isKeyWindow && window.ignoresMouseEvents && m.selected == selected,
+      "hover reuses the thumbnail without selecting or activating")
+    shot("image-hover", window: window)
+    m.panel.dismissImageHover(owner: owner)
+    try require(!window.isVisible && view.image == nil, "pointer exit clears the hover image")
+
+    enter()
+    try await Task.sleep(nanoseconds: 575_000_000)
+    m.scroll?.contentView.scroll(to: NSPoint(x: 14, y: 0))
+    try await Task.sleep(nanoseconds: 40_000_000)
+    try require(!window.isVisible && view.image == nil, "scroll clears the hover image")
+    print("PASS delayed, mouse-transparent thumbnail hover and immediate cleanup")
+  }
+  func pressLocate() {
+    let event = NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+      windowNumber: m.panel.windowNumber, context: nil, characters: "g",
+      charactersIgnoringModifiers: "g", isARepeat: false, keyCode: 5)!
+    m.panel.sendEvent(event)
+  }
+  @MainActor func checkSearchAndFilters() async throws {
+    func settled() async throws {
+      for _ in 0..<80 where m.loading { try await Task.sleep(nanoseconds: 20_000_000) }
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    let seed: [(String, String, String, String)] = [
+      ("进度 Needle 交接", "备忘录", "com.apple.Notes", "项目记录"),
+      (String(repeating: "上文\n", count: 235) + "参考 NeEdLe 条目", "备忘录", "com.apple.Notes", "长文"),
+      ("// Swift\n" + String(repeating: "// 注释\n", count: 140) + "let value = \"NEEDLE\"", "终端", "com.apple.Terminal", "长代码"),
+    ]
+    try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+      m.perform {
+        result.resume(with: Result {
+          for (text, source, bundle, title) in seed {
+            try m.db.save(Payload(text: text), info: Entry(source: source, bundle: bundle, title: title))
+          }
+        })
+      }
+    }
+    let boardCount = m.clip.board.changeCount
+    m.panel.appearance = NSAppearance(named: .aqua)
+    m.show()
+    if m.list { m.layout() }
+    m.apply(Filter(query: "needle"))
+    try await settled()
+    try require(
+      m.items.count == 3 && m.searchDisplay.excerpts.count == 2, "search excerpts arrive with results")
+    m.select(m.items[0])
+    m.select(m.items[1], flags: .command)
+    try await settled()
+    shot("search-multiselect")
+    m.panel.appearance = NSAppearance(named: .darkAqua)
+    m.layout()
+    try await settled()
+    shot("search-list-highlight")
+    m.layout()
+    try await settled()
+
+    guard let deck = m.scroll as? DeckScroll, let host = deck.cells[0],
+      let button = sourceButton(in: host), let root = m.panel.contentView
+    else { throw Failure("missing source filter button") }
+    let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: root.superview)
+    try require(root.hitTest(point) === button, "source icon owns its hit area")
+    button.performClick(nil)
+    button.performClick(nil)
+    try await settled()
+    try require(
+      m.filter.query == "needle" && m.filter.source == host.rootView.e.source
+        && m.items.allSatisfy { $0.source == m.filter.source } && m.clip.board.changeCount == boardCount,
+      "source double-click preserves search without pasting")
+    var frame = m.panel.frame
+    frame.size.width = 720
+    m.panel.setFrame(frame, display: true)
+    m.filter.kind = m.current?.kind
+    m.reload()
+    try await settled()
+    shot("search-filter-chips")
+
+    let oldFilter = m.filter
+    let oldExcerpts = m.searchDisplay.excerpts
+    pressLocate()
+    try await settled()
+    guard let anchor = m.anchor, let other = m.items.first(where: { $0.source != anchor.source })
+    else { throw Failure("missing located entry and neighbouring source") }
+    m.filterSource(other)
+    try await settled()
+    try require(m.current?.source == other.source && !m.selected.contains(anchor.id), "visible selection after filtering location")
+    m.escape()
+    try require(
+      m.filter == oldFilter && m.searchDisplay.excerpts == oldExcerpts && m.clip.board.changeCount == boardCount,
+      "return to previous filters and search excerpts")
+    m.close()
+    print("PASS search highlights / multi-selection / source icon / filter chips / location / unchanged clipboard")
+  }
+  @MainActor func checkClipboardSourceUI() async throws {
+    let query = "通用剪贴板样例"
+    let board = m.clip.board
+    func copy(_ text: String, remote: Bool) throws {
+      let item = NSPasteboardItem()
+      item.setString(text, forType: .string)
+      if remote { item.setString("1", forType: Clipboard.remoteType) }
+      board.clearContents()
+      try require(board.writeObjects([item]), "clipboard source UI fixture")
+      m.poll()
+    }
+    try require(m.clip.recordsRemote, "remote clipboard records by default")
+    m.setRecordsRemoteClipboard(false)
+    try require(!m.clip.recordsRemote, "remote clipboard setting applies immediately")
+    m.applySettings()
+    try require(!m.clip.recordsRemote, "remote clipboard setting persists")
+    try copy(query + "已忽略", remote: true)
+    try copy(query + "本地记录", remote: false)
+    m.setRecordsRemoteClipboard(true)
+    try copy(query + "接收自另一台设备", remote: true)
+    try m.io.sync {
+      let rows = try m.db.find(Filter(query: query))
+      try require(
+        rows.count == 2 && rows.contains { $0.displaySource == EntrySource.unknown }
+          && rows.contains { $0.isRemoteClipboard && $0.device == m.db.device && !$0.shared },
+        "poll stores enabled remote and local copies only")
+      try m.db.save(
+        Payload(text: query + "旧记录"),
+        info: Entry(source: EntrySource.loginWindow, bundle: EntrySource.loginWindowBundle))
+    }
+
+    m.panel.appearance = NSAppearance(named: .aqua)
+    m.show()
+    if m.list { m.layout() }
+    m.apply(Filter(query: query))
+    for _ in 0..<80 where m.loading { try await Task.sleep(nanoseconds: 20_000_000) }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    try require(
+      m.items.count == 3 && m.sources.contains(EntrySource.remote)
+        && m.sources.contains(EntrySource.unknown) && !m.sources.contains(EntrySource.loginWindow),
+      "source menu groups legacy loginwindow under unknown")
+    guard let deck = m.scroll as? DeckScroll,
+      let remote = deck.cells.values.first(where: { $0.rootView.e.isRemoteClipboard }),
+      let legacy = deck.cells.values.first(where: { $0.rootView.e.source == EntrySource.loginWindow }),
+      let remoteButton = sourceButton(in: remote), let legacyButton = sourceButton(in: legacy)
+    else { throw Failure("missing remote or legacy source button") }
+    try require(
+      remoteButton.toolTip == "按来源筛选：\(EntrySource.remote)"
+        && legacyButton.toolTip == "按来源筛选：\(EntrySource.unknown)",
+      "source icons expose the same labels as the menu")
+    shot("remote-clipboard")
+    remoteButton.performClick(nil)
+    for _ in 0..<80 where m.loading { try await Task.sleep(nanoseconds: 20_000_000) }
+    try require(
+      m.filter.query == query && m.filter.source == EntrySource.remote
+        && m.items.count == 1 && m.items.first?.isRemoteClipboard == true,
+      "remote source button filters the visible results")
+    m.close()
+    print("PASS remote clipboard setting / poll / source icon tooltip and filtering")
+  }
+  @MainActor func readmeSearchScreenshot() async throws {
+    let examples = [
+      ("湖滨半日行程：从龙翔桥出发，沿西湖散步", "备忘录", "com.apple.Notes"),
+      ("酒店确认：杭州湖滨，周六 14:00 后办理入住", "邮件", "com.apple.mail"),
+      ("周六 17:30 湖滨银泰见，地铁龙翔桥站出来", "信息", "com.apple.MobileSMS"),
+    ]
+    let now = Date()
+    try m.io.sync {
+      for (index, (text, source, bundle)) in examples.enumerated() {
+        try m.db.save(
+          Payload(text: text),
+          info: Entry(source: source, bundle: bundle, time: now.addingTimeInterval(-Double(index + 1) * 60)))
+      }
+    }
+    let boardCount = m.clip.board.changeCount
+    m.panel.appearance = NSAppearance(named: .darkAqua)
+    m.show()
+    if !m.list { m.layout() }
+    m.apply(Filter(query: "湖滨"))
+    for _ in 0..<80 where m.loading { try await Task.sleep(nanoseconds: 20_000_000) }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    let rows = m.items
+    try require(rows.map(\.preview) == examples.map { $0.0 }, "README search fixtures appear first")
+    m.select(rows[0])
+    m.select(rows[1], flags: .command)
+    var frame = m.panel.frame
+    frame.size.height = Panel.minimumSize.height
+    m.panel.setFrame(frame, display: true)
+    try await Task.sleep(nanoseconds: 100_000_000)
+    try require(
+      m.selected == rows.prefix(2).map(\.id) && m.clip.board.changeCount == boardCount,
+      "README screenshot selection and untouched clipboard")
+    shot("readme-search")
+    m.close()
+  }
   func journey(_ list: Bool, _ done: @escaping () -> Void) {
     m.apply(Filter(query: "AA123"))
     after(0.35) {
@@ -452,7 +921,7 @@ func screens(_ m: Controller) throws {
         charactersIgnoringModifiers: "", isARepeat: false, keyCode: list ? 125 : 124)!
       m.panel.sendEvent(key)
       guard m.current == hit else { exit(6) }
-      m.locate(hit)
+      pressLocate()
       after(0.45) {
         guard m.items.count == 10, m.current == hit, m.items[7].preview == "Q8WK2P" else { exit(4) }
         shot(list ? "list-locate" : "cards-locate")
@@ -470,12 +939,75 @@ func screens(_ m: Controller) throws {
       }
     }
   }
+  @MainActor func checkCardSizes() async throws {
+    let cases: [(CardSize, NSSize)] = [
+      (.small, NSSize(width: 176, height: 220)),
+      (.medium, NSSize(width: 212, height: 266)),
+      (.large, NSSize(width: 256, height: 320)),
+    ]
+    func checkCells(_ size: NSSize) throws {
+      guard let deck = m.scroll as? DeckScroll, let first = deck.cells[0],
+        let second = deck.cells[1]
+      else { throw Failure("missing cards") }
+      try require(
+        first.frame.size == size && second.frame.minX - first.frame.maxX == 14,
+        "card size \(size), measured \(first.frame.size), gap 14 pt")
+    }
+
+    try require(m.cardSize == .medium, "medium by default")
+    for (preset, size) in cases {
+      m.openSettings()
+      m.cardSize = preset
+      m.escape()
+      try await Task.sleep(nanoseconds: 140_000_000)
+      try checkCells(size)
+      try require(
+        m.panel.frame.height == size.height + 88
+          && m.prefs.string(forKey: "cardPreset") == preset.rawValue,
+        "\(preset.rawValue) window size and persistence")
+      shot("cards-\(preset.rawValue)")
+    }
+
+    m.prefs.set("{900, 440}", forKey: "cardSize")
+    try require(m.panel.size(forList: false) == NSSize(width: 900, height: 448), "legacy card size")
+    m.prefs.removeObject(forKey: "cardSize")
+    var resized = m.panel.frame
+    resized.size = NSSize(width: 760, height: 432)
+    m.panel.setFrame(resized, display: true)
+    m.panel.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+    m.openSettings()
+    m.cardSize = .medium
+    m.escape()
+    try await Task.sleep(nanoseconds: 140_000_000)
+    try require(m.panel.frame.size == NSSize(width: 760, height: 378), "retained custom card size")
+    try checkCells(cases[1].1)
+
+    m.locate(m.items[0])
+    try await Task.sleep(nanoseconds: 180_000_000)
+    try require(m.panel.frame.height == 406, "location row fits with exact-size cards")
+    try checkCells(cases[1].1)
+    m.escape()
+    try require(m.panel.frame.height == 378, "return from location restores height")
+
+    m.layout()
+    try await Task.sleep(nanoseconds: 140_000_000)
+    guard let deck = m.scroll as? DeckScroll, let first = deck.cells[0], let second = deck.cells[1]
+    else { throw Failure("missing list rows") }
+    try require(
+      m.panel.frame.height == 484 && first.frame.height == 63
+        && second.frame.minY - first.frame.minY == 69,
+      "list height and row spacing")
+    m.prefs.removeObject(forKey: "cardPanelSize")
+    m.layout()
+    print("PASS card presets 176×220 / 212×266 / 256×320, spacing, persisted resize / location / list")
+  }
   after(0.8) {
     shot("cards")
     Task { @MainActor in
       do {
         try checkTabTargets()
         try checkSelection()
+        try await checkCardSizes()
         guard let e = m.items.first(where: { $0.kind == .link }) else {
           throw Failure("no sample link")
         }
@@ -496,10 +1028,14 @@ func screens(_ m: Controller) throws {
         m.showPreview(e)
         try await Task.sleep(nanoseconds: 250_000_000)
         guard m.preview == e && m.largeText == e.preview else { exit(13) }
+        pressLocate()
+        try require(m.preview == e && m.anchor == nil, "locate shortcut respects preview")
         shot("link-space")
         m.escape()
         print("PASS offline HTML / title / icon / cover / space preview")
         try await checkPrivateUI()
+        try checkHistorySettings()
+        try await checkTagMenu()
         runJourneys()
       } catch {
         print("FAIL preview", error.localizedDescription)
@@ -509,8 +1045,11 @@ func screens(_ m: Controller) throws {
   }
   @MainActor func checkPrivateUI() async throws {
     try require(
-      m.privateMinutes == 5 && !m.privateUnlocked && m.privateTabHelp == nil,
+      m.privateUnlockChoice == .fiveMinutes && !m.privateUnlocked && m.privateTabHelp == nil,
       "private defaults")
+    m.prefs.set(17, forKey: "privateMinutes")
+    try require(m.privateUnlockChoice == .custom && m.privateCustomMinutes == 17, "legacy duration")
+    m.setPrivateUnlockChoice(.fiveMinutes)
     m.apply(Filter(privateOnly: true))
     try require(!m.filter.privateOnly, "private filter needs authentication")
     m.simulatePrivateAccess()
@@ -542,11 +1081,13 @@ func screens(_ m: Controller) throws {
     try require(
       !m.privateUnlocked && !m.filter.privateOnly && !m.canAccess(privateItem), "manual relock")
     m.simulatePrivateAccess(elapsed: 90)
-    m.privateMinutes = 1
+    m.setPrivateUnlockChoice(.custom, customMinutes: 1)
     try require(
-      !m.privateUnlocked && m.prefs.integer(forKey: "privateMinutes") == 1,
+      !m.privateUnlocked && m.privateUnlockStart == nil && m.privateCustomMinutes == 1,
       "shorter preference locks immediately")
-    m.privateMinutes = 5
+    m.setPrivateUnlockChoice(.custom, customMinutes: Int.max)
+    try require(m.privateCustomMinutes == 1, "custom duration rejects overflow")
+    m.setPrivateUnlockChoice(.fiveMinutes)
     m.simulatePrivateAccess(elapsed: 299)
     m.locate(privateItem)
     m.showPreview(privateItem)
@@ -565,15 +1106,98 @@ func screens(_ m: Controller) throws {
     try require(
       m.privateUnlockStart == nil && m.filter.query == "AA123" && m.items.count == 2,
       "expiry preserves public results")
-    m.simulatePrivateAccess()
+    m.simulatePrivateAccess(elapsed: 299.8)
+    usleep(250_000)
+    try require(m.privateUnlockStart != nil && !m.privateUnlocked, "expired while timer is pending")
+    m.setPrivateUnlockChoice(.session)
+    try require(!m.privateUnlocked && m.privateUnlockStart == nil, "expired unlock cannot be extended")
+    m.simulatePrivateAccess(elapsed: 86400)
+    try require(m.privateUnlocked && m.onPrivateTab, "session unlock has no timer expiry")
     delegate.secure()
     try require(
       !m.privateUnlocked && !m.panel.isVisible && m.clip.board.changeCount == count,
       "sleep clears private access")
+    m.setPrivateUnlockChoice(.fiveMinutes)
     m.show()
     print(
       "PASS timed private access / tooltip states / tab switching / reopen / manual lock / settings / timeout / lock screen"
     )
+  }
+
+  func checkHistorySettings() throws {
+    let legacyIDs: Set<String> = ["com.apple.Safari", "local.hypaste.uninstalled", "com.apple.finder"]
+    m.prefs.set("com.apple.Safari, local.hypaste.uninstalled，com.apple.finder", forKey: "excluded")
+    m.applySettings()
+    try require(m.clip.excluded == legacyIDs, "load legacy application exclusions")
+    m.setExcluded(m.clip.excluded.union(["com.apple.TextEdit"]))
+    m.exclude("com.apple.Preview")
+    m.setExcluded(m.clip.excluded.subtracting(["com.apple.finder"]))
+    m.applySettings()
+    try require(
+      m.clip.excluded == legacyIDs.subtracting(["com.apple.finder"])
+        .union(["com.apple.TextEdit", "com.apple.Preview"]),
+      "add, remove, and right-click exclude retain uninstalled IDs")
+    m.setExcluded([])
+    m.hint = ""
+
+    m.pause(5)
+    try require(m.clip.paused && m.suspended != nil, "pause recording")
+    m.suspended = Date(timeIntervalSinceNow: -1)
+    m.poll()
+    try require(!m.clip.paused && m.suspended == nil, "resume automatically")
+    m.pause(30)
+    m.pause(0)
+    try require(!m.clip.paused && m.suspended == nil, "resume manually")
+
+    m.prefs.set(0, forKey: "days")
+    m.prefs.set(Int.max, forKey: "mb")
+    try require(
+      m.historyLimit("days", in: Controller.retentionDaysRange) == 1
+        && m.historyLimit("mb", in: Controller.storageMBRange) == 100_000,
+      "bound legacy history limits")
+    m.prefs.removeObject(forKey: "days")
+    m.prefs.removeObject(forKey: "mb")
+    print("PASS legacy and new exclusion actions / pause and resume / retention limits")
+  }
+
+  @MainActor func checkTagMenu() async throws {
+    func travelTab() -> TabButton? {
+      guard m.canManageTag(CustomTag(name: "旅行", locked: false)), let view = m.panel.contentView else {
+        return nil
+      }
+      return tabButtons(view).first { $0.customTag?.name == "旅行" && $0.customTag?.locked == false }
+    }
+    for _ in 0..<50 where travelTab() == nil {
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    guard let button = travelTab() else { throw Failure("toolbar button for tag 旅行") }
+    guard let rightClick = NSEvent.mouseEvent(
+        with: .rightMouseDown, location: button.convert(.zero, to: nil), modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: m.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+    else { throw Failure("custom tag right-click test event") }
+    guard let menu = button.menu(for: rightClick),
+      let palette = menu.item(withTitle: "标签颜色")?.submenu
+    else { throw Failure("custom tag menu and palette") }
+    guard let color = palette.item(withTitle: "蓝色"), let action = color.action else {
+      throw Failure("custom tag blue menu action")
+    }
+    try require(
+      menu.item(withTitle: "重命名…") != nil && menu.item(withTitle: "删除标签…") != nil
+        && palette.item(withTitle: "自动配色")?.state == .on,
+      "custom tag menu actions")
+    let sent = NSApp.sendAction(action, to: color.target, from: color)
+    try require(sent, "select native menu color")
+    for _ in 0..<50 where m.tagColors["旅行"] != .blue {
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    try require(
+      m.tagColors["旅行"] == .blue
+        && button.menu(for: rightClick)?.item(withTitle: "标签颜色")?.submenu?
+          .item(withTitle: "蓝色")?.state == .on,
+      "chosen tag color and menu state")
+    shot("tag-color")
+    print("PASS native custom tag context menu and color selection")
   }
 
   func runJourneys() {
@@ -587,8 +1211,40 @@ func screens(_ m: Controller) throws {
           m.panel.present(true)
           after(0.5) {
             shot("settings")
-            m.close()
-            after(0.1) { cycles(12, []) }
+            Task { @MainActor in
+              do {
+                try await checkShortcutSettings()
+                try await checkPreviewModeHelp()
+                try await checkChangelogSettings()
+              }
+              catch {
+                print("FAIL settings", error.localizedDescription)
+                exit(16)
+              }
+              m.escape()
+              m.setPrivateUnlockChoice(.custom, customMinutes: 75)
+              m.setExcluded(["com.apple.Safari", "local.hypaste.uninstalled"])
+              m.pause(5)
+              after(0.1) {
+                m.openSettings(sync: true)
+                after(0.5) {
+                  if let view = m.panel.contentView, let scroll = settingsScroll(view) {
+                    var origin = scroll.contentView.bounds.origin
+                    origin.y += scroll.documentView?.isFlipped == true ? -145 : 145
+                    scroll.contentView.scroll(to: origin)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                  }
+                  after(0.1) {
+                    shot("settings-privacy")
+                    m.pause(0)
+                    m.setExcluded([])
+                    m.setPrivateUnlockChoice(.fiveMinutes)
+                    m.close()
+                    after(0.1) { cycles(12, []) }
+                  }
+                }
+              }
+            }
           }
         }
       }

@@ -20,7 +20,7 @@ mkdir -p "$out"
 work=$(mktemp -d "$out/work.XXXXXX")
 trap 'rm -r "$work"' EXIT
 mkdir "$work/Scripts" "$work/sparkle" "$work/feed"
-cp Info.plist Package.swift "$work/"
+cp Info.plist Package.swift CHANGELOG.md "$work/"
 cp Scripts/build.sh Scripts/icon.swift "$work/Scripts/"
 cp -R Sources "$work/"
 
@@ -62,7 +62,10 @@ codesign --verify --deep --strict "$bundle"
 
 feed="$work/feed/appcast.xml"
 base="$repo/releases/download/v$version/"
-"$tools/generate_appcast" --ed-key-file "$keys/sparkle.key" --maximum-deltas 0 \
+notes="$bundle/Contents/Resources/CHANGELOG.md"
+cmp "$work/CHANGELOG.md" "$notes"
+cp "$notes" "$work/feed/${file%.zip}.md"
+"$tools/generate_appcast" --ed-key-file "$keys/sparkle.key" --maximum-deltas 0 --embed-release-notes \
   --download-url-prefix "$base" -o "$feed" "$work/feed"
 "$tools/sign_update" --verify --ed-key-file "$keys/sparkle.key" "$feed"
 signature=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed")
@@ -70,6 +73,10 @@ signature=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])'
 [[ "$(xmllint --xpath 'string(//enclosure/@url)' "$feed")" == "$base$file" ]]
 [[ "$(xmllint --xpath 'string(//*[local-name()="version"])' "$feed")" == "$build" ]]
 [[ "$(xmllint --xpath 'string(//*[local-name()="bundleIdentifier"])' "$feed")" == local.qingtie.QuickPaste ]]
+description=$(xmllint --xpath 'string(/rss/channel/item/description[@*[local-name()="format"] = "markdown"])' "$feed")
+[[ "$description" == "$(cat "$notes")" ]] || {
+  echo "更新清单中的版本说明与安装包中的 CHANGELOG.md 不一致。" >&2; exit 1;
+}
 mv -f "$zip" "$feed" "$out/"
 echo "已生成 $out/$file 和 appcast.xml"
 (cd "$out" && shasum -a 256 "$file" appcast.xml)

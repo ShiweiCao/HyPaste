@@ -133,12 +133,16 @@ jobs:
               exit 1
             fi
           fi
-          args=(--notes-file -)
-          if [[ "$MODE" == "创建草稿" ]]; then args+=(--draft); fi
-          gh release create "$tag" "$FILE" appcast.xml --target "$GITHUB_SHA" --title "HyPaste $tag" "${args[@]}" <<EOF
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GH_REPO/contents/CHANGELOG.md?ref=$GITHUB_SHA" > release-notes.md
+          cat >> release-notes.md <<EOF
+
+
           适用于 Apple Silicon，需 macOS 14 或更高版本。下载 $FILE 并解压，将「轻贴.app」移入「应用程序」文件夹。
 
           本版本使用固定自签名证书，未经 Apple 公证。macOS 可能阻止首次启动。后续可右键点击菜单栏图标，选择「检查更新…」。
 
           SHA-256 $CHECKSUM
           EOF
+          args=(--notes-file release-notes.md)
+          if [[ "$MODE" == "创建草稿" ]]; then args+=(--draft); fi
+          gh release create "$tag" "$FILE" appcast.xml --target "$GITHUB_SHA" --title "HyPaste $tag" "${args[@]}"

@@ -136,9 +136,11 @@ class Delegate: NSObject, NSApplicationDelegate {
       i.target = self
       i.tag = tag
     }
-    add("打开轻贴     ⇧⌘" + (m.prefs.string(forKey: "hot") ?? "V"), #selector(toggle))
+    add("打开轻贴" + m.shortcutMenuSuffix(.open), #selector(toggle))
     if !m.hint.isEmpty { add(m.hint, nil) }
-    if !m.queue.isEmpty { add("顺序粘贴 · 剩余 \(m.queue.count) 条", #selector(next)) }
+    if !m.queue.isEmpty {
+      add("顺序粘贴 · 剩余 \(m.queue.count) 条" + m.shortcutMenuSuffix(.next), #selector(next))
+    }
     menu.addItem(.separator())
     if m.clip.paused {
       add("恢复记录", #selector(pause(_:)))
@@ -160,10 +162,7 @@ class Delegate: NSObject, NSApplicationDelegate {
   }
   @objc func toggle() { model.toggle() }
   @objc func pause(_ i: NSMenuItem) { model.pause(i.tag) }
-  @objc func settings() {
-    model.settings = true
-    model.show()
-  }
+  @objc func settings() { model.openSettings() }
   @objc func next() { model.next() }
   @objc func quit() { app.terminate(nil) }
 }
